@@ -8,7 +8,7 @@ trap 'rm -rf "$TMP"' EXIT INT TERM
 REAL_INSTALL=$(command -v install)
 REAL_CP=$(command -v cp)
 export REAL_INSTALL REAL_CP
-for scenario in success custom entware-custom entware-auto archived-settings fail rollback-fail rollback-low-space copy-fail old-candidate fifo-config dry no-start; do
+for scenario in success custom entware-custom entware-auto archived-settings fail rollback-fail rollback-low-space copy-fail old-candidate fifo-config missing-service service-mismatch dry no-start; do
   dir="$TMP/$scenario"
   mkdir -p "$dir/bin" "$dir/tools"
   printf 'original binary\n' >"$dir/bin/telemt-panel"
@@ -16,6 +16,10 @@ for scenario in success custom entware-custom entware-auto archived-settings fai
   printf 'private-config-value\n' >"$dir/config.toml"
   if [ "$scenario" = fifo-config ]; then rm "$dir/config.toml"; mkfifo "$dir/config.toml"; fi
   printf 'ExecStart=%s --config %s\n' "$dir/bin/telemt-panel" "$dir/config.toml" >"$dir/service"
+  case "$scenario" in
+    missing-service) rm "$dir/service" ;;
+    service-mismatch) printf 'ExecStart=%s --config %s\n' "$dir/bin/telemt-panel" "$dir/other.toml" >"$dir/service" ;;
+  esac
   printf '{"panel_binary_path":"%s","panel_service":"testpanel","telemt_service":"telemt","service_manager":"systemd","store_driver":"memory","listen":"127.0.0.1:8080","tls_mode":"http"}\n' "$dir/bin/telemt-panel" >"$dir/report.json"
   if [ "$scenario" = custom ] || [ "$scenario" = entware-custom ]; then
     printf '{"panel_binary_path":"%s","panel_service":"custom-panel","telemt_service":"custom-telemt","service_manager":"custom","store_driver":"memory","listen":"127.0.0.1:8080","tls_mode":"http"}\n' "$dir/bin/telemt-panel" >"$dir/report.json"
@@ -89,7 +93,7 @@ EOF
     do_update_existing
   ) >"$dir/output" 2>&1; then result=0; else result=$?; fi
   case "$scenario" in
-    fail|rollback-fail|rollback-low-space|copy-fail|old-candidate|fifo-config|entware-auto)
+    fail|rollback-fail|rollback-low-space|copy-fail|old-candidate|fifo-config|entware-auto|missing-service|service-mismatch)
       [ "$result" != 0 ] || { cat "$dir/output"; exit 1; }
       [ "$(cat "$dir/bin/telemt-panel")" = "original binary" ]
       [ "$(stat -c %a "$dir/bin/telemt-panel")" = 751 ]
@@ -99,6 +103,13 @@ EOF
           cmp "$dir/bin/telemt-panel" "$dir"/bin/.telemt-panel-backup.*/binary ;;
         rollback-fail) grep -q 'Automatic recovery failed' "$dir/output" ;;
         old-candidate|fifo-config) [ ! -e "$dir/unintended-start" ] && [ ! -e "$dir/service-calls" ] ;;
+        missing-service|service-mismatch)
+          [ ! -e "$dir/service-calls" ]
+          if [ "$scenario" = missing-service ]; then
+            grep -Fq "find the panel service file at $dir/service" "$dir/output"
+          else
+            grep -Fq "$dir/service starts $dir/bin/telemt-panel with config $dir/config.toml" "$dir/output"
+          fi || { cat "$dir/output"; exit 1; } ;;
         entware-auto)
           [ ! -e "$dir/service-calls" ]
           grep -q 'service_manager = "custom"' "$dir/output" ;;

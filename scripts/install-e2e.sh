@@ -58,12 +58,16 @@ if [ "${E2E_INNER:-}" = "" ]; then
     ROOTFS=$(mktemp -d)
     mkdir -p "$ROOTFS/bin" "$ROOTFS/usr/bin" "$ROOTFS/usr/local/bin" "$ROOTFS/etc" "$ROOTFS/var/lib" "$ROOTFS/var/log" "$ROOTFS/run" "$ROOTFS/tmp" "$ROOTFS/dev" "$ROOTFS/src/scripts"
     chmod 1777 "$ROOTFS/tmp"
-    for tool in dirname basename dd tty stty expr du sh bash cp chmod chown mkdir mktemp cat grep awk sed tr sort cut head tail rm mv ln touch rmdir readlink stat sleep kill timeout flock tar install sha256sum id uname date wc find cmp ls sync curl wget getent sudo visudo; do copy_tool "$tool"; done
+    for tool in dirname basename dd tty stty expr du sh bash cp chmod chown mkdir mktemp mkfifo cat grep awk sed tr sort cut head tail rm mv ln touch rmdir readlink stat sleep kill timeout flock tar install sha256sum id uname date wc find cmp ls sync curl wget getent sudo visudo; do copy_tool "$tool"; done
     case "$sc" in
       procd|procd-custom) head -c 4096 /dev/urandom >"$ROOTFS/dev/urandom" ;;
       *) copy_tool openssl ;;
     esac
     cp "$SRC/install.sh" "$ROOTFS/src/install.sh"
+    if [ -n "${TP_TEST_RC4_INSTALLER:-}" ] && [ -n "${TP_TEST_RC4_BINARY:-}" ]; then
+      cp "$TP_TEST_RC4_INSTALLER" "$ROOTFS/src/rc4.sh"
+      cp "$TP_TEST_RC4_BINARY" "$ROOTFS/tmp/rc4-panel"
+    fi
     cp "$0" "$ROOTFS/src/scripts/install-e2e.sh"
     cp "$BIN" "$ROOTFS/tmp/test-panel"
     printf 'root:x:0:0:root:/root:/bin/sh\n' >"$ROOTFS/etc/passwd"
@@ -73,7 +77,12 @@ if [ "${E2E_INNER:-}" = "" ]; then
     chmod 0440 "$ROOTFS/etc/sudoers"
     : >"$ROOTFS/etc/sudo.conf"
     : >"$ROOTFS/dev/null"
-    if E2E_ROOTFS=1 E2E_SINGLE_UID=1 E2E_INNER="$sc" E2E_BIN=/tmp/test-panel unshare -Urm chroot "$ROOTFS" /bin/sh /src/scripts/install-e2e.sh; then
+    mkdir "$ROOTFS/proc"
+    # shellcheck disable=SC2016
+    if E2E_ROOTFS=1 E2E_SINGLE_UID=1 E2E_INNER="$sc" E2E_BIN=/tmp/test-panel unshare -Urmpf sh -ec '
+      mount -t proc proc "$1/proc"
+      exec chroot "$1" /bin/sh /src/scripts/install-e2e.sh
+    ' e2e "$ROOTFS"; then
       echo "=== $sc: PASS"
     else
       echo "=== $sc: FAIL"
@@ -159,9 +168,12 @@ if [ "$SC" = systemd ]; then
 #!/bin/sh
 echo "systemctl \$*" >>"$CALLS"
 case "\$*" in
-  'show --property=FragmentPath '*) printf '/etc/systemd/system/telemt-panel.service\\n' ;;
+  'show --property=LoadState '*) test -e "/etc/systemd/system/\${4%.service}.service" && echo loaded || echo not-found ;;
+  'show --property=ActiveState '*) echo inactive ;;
+  'show --property=DropInPaths '*) : ;;
+  'show --property=FragmentPath '*) printf '/etc/systemd/system/%s.service\\n' "\${4%.service}" ;;
   'show --property=DynamicUser '*) printf 'no\\n' ;;
-  'show --property=User '*) printf 'telemt-panel\\n' ;;
+  'show --property=User '*) sed -n 's/^User=//p' "/etc/systemd/system/\${4%.service}.service" ;;
 esac
 EOF
   chmod 0755 "$STUB/systemctl"
@@ -207,9 +219,6 @@ EOF
 fi
 cat >"$STUB/install" <<'EOF'
 #!/bin/sh
-for destination do
-  if [ -n "${FAIL_SERVICE_WRITE:-}" ] && [ "$destination" = "$FAIL_SERVICE_WRITE" ]; then exit 1; fi
-done
 args=""
 skip=0
 for a in "$@"; do
@@ -220,6 +229,17 @@ for a in "$@"; do
   esac
 done
 eval "exec /usr/bin/install $args"
+EOF
+cat >"$STUB/ln" <<'EOF'
+#!/bin/sh
+for destination do
+  if [ -n "${INTERRUPT_SERVICE_WRITE:-}" ] && [ "$destination" = "$INTERRUPT_SERVICE_WRITE" ]; then
+    kill -KILL "$PPID"
+    exit 1
+  fi
+  if [ -n "${FAIL_SERVICE_WRITE:-}" ] && [ "$destination" = "$FAIL_SERVICE_WRITE" ]; then exit 1; fi
+done
+exec /bin/ln "$@"
 EOF
 chmod 0755 "$STUB"/*
 PATH="$STUB:$PATH"
@@ -335,6 +355,93 @@ fi
 
 echo "--- install"
 if [ "$SC" = systemd ] && [ "$(timeout 5 "$BIN" update-worker --protocol 2>/dev/null)" = 1 ]; then
+  for action in purge install; do
+    if TP_RUN_AS=root INTERRUPT_SERVICE_WRITE=/etc/systemd/system/telemt-panel.service run_installer install >"$WORK/interrupted-$action.log" 2>&1; then
+      fail "service publication was not interrupted"
+    fi
+    check test -f "$CONFIG"
+    check test -x "$PANEL_BIN"
+    check test ! -e /etc/systemd/system/telemt-panel.service
+    cp "$CONFIG" "$WORK/interrupted.toml"
+    touch "$PANEL_DATA_DIR/unrelated"
+    if [ "$action" = purge ]; then
+      printf 'unrelated lock contents\n' >"$PANEL_DATA_DIR/updater/operation.lock"
+      mkfifo "$WORK/input"
+      exec 6<>"$WORK/input"
+      "$PANEL_BIN" hash-password <&6 >"$WORK/hash.log" 2>&1 &
+      active_pid=$!
+      for attempt in 1 2 3 4 5; do
+        [ "$(readlink "/proc/$active_pid/exe")" = "$PANEL_BIN" ] && break
+        sleep 1
+      done
+      if run_installer --dry-run purge >"$WORK/live.log" 2>&1; then fail "purge accepted a running panel executable"; fi
+      kill "$active_pid"; wait "$active_pid" 2>/dev/null || :
+      exec 6>&-
+      cp "$PANEL_BIN.start" "$WORK/original-launcher"
+      printf 'operator replacement\n' >"$PANEL_BIN.start"
+      if run_installer purge >"$WORK/foreign.log" 2>&1; then fail "purge accepted a replacement launcher"; fi
+      check cmp "$CONFIG" "$WORK/interrupted.toml"
+      check test -x "$PANEL_BIN"
+      check grep -qx 'operator replacement' "$PANEL_BIN.start"
+      cp "$WORK/original-launcher" "$PANEL_BIN.start"
+    fi
+    run_installer --dry-run "$action" >"$WORK/preview-$action.log" 2>&1 || { cat "$WORK/preview-$action.log"; exit 1; }
+    check cmp "$CONFIG" "$WORK/interrupted.toml"
+    check test ! -e /etc/systemd/system/telemt-panel.service
+    run_installer "$action" >"$WORK/retry-$action.log" 2>&1 || { cat "$WORK/retry-$action.log"; exit 1; }
+    check test -f "$PANEL_DATA_DIR/unrelated"
+    if [ "$action" = install ]; then
+      check cmp "$CONFIG" "$WORK/interrupted.toml"
+      check test -f /etc/systemd/system/telemt-panel.service
+      run_installer purge >"$WORK/purge-complete.log" 2>&1 || { cat "$WORK/purge-complete.log"; exit 1; }
+    fi
+    check test ! -e "$CONFIG"
+    check test ! -e "$PANEL_BIN"
+    check test ! -e "$PANEL_BIN.start"
+    check test ! -e /etc/systemd/system/telemt-panel-updater.service
+    check test ! -e /etc/sudoers.d/telemt-panel
+    if [ "$action" = purge ]; then check grep -qx 'unrelated lock contents' "$PANEL_DATA_DIR/updater/operation.lock"; fi
+    check test -z "$(find "$(dirname "$PANEL_BIN")" /etc/systemd/system -name '.telemt-panel-restore.*' -print)"
+  done
+  for action in purge install; do
+    if TP_RUN_AS=root INTERRUPT_SERVICE_WRITE="$PANEL_BIN" run_installer install >"$WORK/early-stop.log" 2>&1; then fail "binary publication was not interrupted"; fi
+    check test ! -e "$CONFIG"
+    check test ! -e "$PANEL_BIN"
+    if [ "$action" = install ]; then
+      cp /etc/telemt-panel-reinstall.pending/config "$WORK/expected.toml"
+      cp "$BIN" "$WORK/candidate"; chmod 0644 "$WORK/candidate"
+      sh "$SRC/install.sh" --yes --no-start --binary "$WORK/candidate" install >"$WORK/early-resume.log" 2>&1 || { cat "$WORK/early-resume.log"; exit 1; }
+      check cmp "$CONFIG" "$WORK/expected.toml"
+      check test -f /etc/systemd/system/telemt-panel.service
+    fi
+    sh "$SRC/install.sh" --lang en --yes purge >"$WORK/early-purge.log" 2>&1 || { cat "$WORK/early-purge.log"; exit 1; }
+    check test ! -e /etc/telemt-panel-reinstall.pending
+    check test -z "$(find "$(dirname "$PANEL_BIN")" -name '.telemt-panel-restore.*' -print)"
+  done
+  if [ -f /src/rc4.sh ]; then
+    mkdir -p "$(dirname "$PANEL_BIN")"
+    cp /tmp/rc4-panel "$PANEL_BIN"
+    printf '[Service]\nExecStart=%s --config /etc/another.toml\n' "$PANEL_BIN" >/etc/systemd/system/another.service
+    if sh "$SRC/install.sh" --lang en --yes purge >"$WORK/foreign-unit.log" 2>&1; then fail "removed a binary used by another service"; fi
+    check test -x "$PANEL_BIN"
+    rm /etc/systemd/system/another.service
+    sh "$SRC/install.sh" --lang en --yes purge >"$WORK/rc4-binary-purge.log" 2>&1 || { cat "$WORK/rc4-binary-purge.log"; exit 1; }
+    check test ! -e "$PANEL_BIN"
+    for action in purge install; do
+      TP_ADMIN_PASSWORD=e2e-password TP_RUN_AS=root TP_LISTEN="127.0.0.1:$PORT" \
+        sh /src/rc4.sh --yes --no-start --binary /tmp/rc4-panel >"$WORK/rc4.log" 2>&1 || { cat "$WORK/rc4.log"; exit 1; }
+      rm /etc/systemd/system/telemt-panel.service
+      cp "$CONFIG" "$WORK/original-rc4.toml"
+      sh "$SRC/install.sh" --lang en --yes --no-start --version v1.0.0-rc.4 "$action" >"$WORK/rc4-$action.log" 2>&1 || { cat "$WORK/rc4-$action.log"; exit 1; }
+      if [ "$action" = install ]; then
+        check cmp "$CONFIG" "$WORK/original-rc4.toml"
+        check test -f /etc/systemd/system/telemt-panel.service
+        run_installer purge >"$WORK/rc4-clean.log" 2>&1 || { cat "$WORK/rc4-clean.log"; exit 1; }
+      fi
+      check test ! -e "$CONFIG"
+      check test ! -e "$PANEL_BIN"
+    done
+  fi
   if FAIL_SERVICE_WRITE=/etc/systemd/system/telemt-panel.service run_installer install >"$WORK/service-fail.log" 2>&1; then
     fail "installer ignored failed service publication"
   fi

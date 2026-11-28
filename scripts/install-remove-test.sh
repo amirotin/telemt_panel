@@ -9,7 +9,7 @@ if [ ! -x "$PARSER" ]; then echo "SKIP removal fixtures: set TP_TEST_BINARY"; ex
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT INT TERM
 HASH=$(printf 'fixture-password\n' | "$PARSER" hash-password)
-for scenario in uninstall retained-purge interrupted-purge replaced-binary unsafe-receipt unsafe-service purge remote-telemt external-config legacy unsafe overlap binary-overlap symlink stop-fails service-mismatch changed dry after-uninstall worker-data worker-unbound-data worker-retained-data worker-unregistered-retry worker-partial-launcher worker-partial-updater worker-partial-purge worker-partial-replaced; do
+for scenario in uninstall retained-purge interrupted-purge replaced-binary unsafe-receipt unsafe-service purge remote-telemt external-config legacy unsafe overlap binary-overlap symlink stop-fails missing-service service-mismatch changed dry after-uninstall worker-data worker-unbound-data worker-retained-data worker-unregistered-retry worker-partial-launcher worker-partial-updater worker-partial-purge worker-partial-replaced; do
   CASE="$TMP/$scenario"
   mkdir -p "$CASE/config" "$CASE/data" "$CASE/bin" "$CASE/telemt" "$CASE/tools" "$CASE/external"
   printf 'panel binary\n' >"$CASE/bin/panel"
@@ -48,6 +48,7 @@ for scenario in uninstall retained-purge interrupted-purge replaced-binary unsaf
     printf 'ExecStart=%s --config %s\n' "$CASE/bin/panel" "$CASE/external/panel.toml" >"$CASE/unit"
   fi
   case "$scenario" in
+    missing-service) rm "$CASE/unit" ;;
     service-mismatch) printf 'other service\n' >"$CASE/unit" ;;
     unsafe-receipt) ln -s "$CASE/external" "$CASE/receipt" ;;
     unsafe-service) chmod 0666 "$CASE/unit" ;;
@@ -171,7 +172,15 @@ EOF
     else do_purge; fi
   ) >"$CASE/output" 2>&1; then result=0; else result=$?; fi
   case "$scenario" in
-    unsafe|overlap|binary-overlap|symlink|stop-fails|service-mismatch|changed|unsafe-receipt|unsafe-service)
+    missing-service|service-mismatch)
+      [ "$result" != 0 ] && [ ! -e "$CASE/calls" ] || exit 1
+      [ -f "$CASE/bin/panel" ] && [ -f "$CASE/config/config.toml" ] && [ -f "$CASE/data/history" ] || exit 1
+      if [ "$scenario" = missing-service ]; then
+        grep -Fq "find the panel service file at $CASE/unit" "$CASE/output"
+      else
+        [ -f "$CASE/unit" ] && grep -Fq "$CASE/unit starts $CASE/bin/panel with config $CASE/config/config.toml" "$CASE/output"
+      fi || { cat "$CASE/output"; exit 1; } ;;
+    unsafe|overlap|binary-overlap|symlink|stop-fails|changed|unsafe-receipt|unsafe-service)
       [ "$result" != 0 ] || { cat "$CASE/output"; exit 1; }
       [ -f "$CASE/bin/panel" ] && [ -f "$CASE/unit" ] && [ -f "$CASE/data/history" ]
       if [ "$scenario" != stop-fails ]; then [ ! -e "$CASE/calls" ]; fi ;;

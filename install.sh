@@ -37,6 +37,9 @@ UPDATE_PRIVILEGES=0
 WORKER_PROTOCOL=0
 WORKER_PENDING=0
 FRESH_FILE_ACTION=""
+PENDING_INSTALL=""
+PENDING_LOCK_PID=""
+RC4_BINARY_ONLY=0
 WORKER_MIGRATE=0
 WORKER_REMOVE_LEGACY=0
 WORKER_KEEP_SUDOERS=0
@@ -162,6 +165,24 @@ t() {
     en:reinstall_receipt_failed) _f='Could not retain the service for reinstallation in %s. Removal stopped.' ;;
     ru:update_preflight_failed) _f='Проверка существующей установки или нового бинарника не пройдена; обновление не применено.' ;;
     en:update_preflight_failed) _f='Existing installation or candidate validation failed; update not applied.' ;;
+    ru:panel_service_missing) _f='Не удалось найти файл службы панели %s. Проверьте, какая служба запускает %s.' ;;
+    en:panel_service_missing) _f='Could not find the panel service file at %s. Check which service starts %s.' ;;
+    ru:panel_service_mismatch) _f='Не удалось подтвердить, что служба %s запускает %s с конфигом %s. Сверьте пути в команде запуска службы.' ;;
+    en:panel_service_mismatch) _f='Could not verify that service file %s starts %s with config %s. Check the paths in the service startup command.' ;;
+    ru:pending_install) _f='Обнаружена прерванная установка панели.' ;;
+    en:pending_install) _f='Found an interrupted panel installation.' ;;
+    ru:pending_conflict) _f='Восстановление остановлено. Проверьте принадлежность, содержимое и состояние %s.' ;;
+    en:pending_conflict) _f='Recovery stopped. Check the ownership, contents and current state of %s.' ;;
+    ru:pending_remove_binary) _f='Удалить проверенный бинарник прерванной установки %s?' ;;
+    en:pending_remove_binary) _f='Remove the verified binary from the interrupted installation at %s?' ;;
+    ru:pending_purge_q) _f='Удалить перечисленные файлы прерванной установки и оставшиеся пустые каталоги панели?' ;;
+    en:pending_purge_q) _f='Remove the listed files from the interrupted installation and its remaining empty directories?' ;;
+    ru:pending_action) _f='Найдена незавершённая операция в %s. Повторите install или purge.' ;;
+    en:pending_action) _f='An incomplete operation was found at %s. Rerun install or purge.' ;;
+    ru:pending_finish_purge) _f='Удаление бинарника rc.4 было прервано. Повторите purge.' ;;
+    en:pending_finish_purge) _f='Removal of the rc.4 binary was interrupted. Rerun purge.' ;;
+    ru:pending_version) _f='Прерванная установка использует %s. Завершите её с этой версией, затем обновите панель.' ;;
+    en:pending_version) _f='The interrupted installation uses %s. Complete it with this version before updating the panel.' ;;
     ru:reinstall_plan) _f='Будут восстановлены бинарник и служба панели с сохранённой конфигурацией.' ;;
     en:reinstall_plan) _f='The panel binary and service will be restored with the retained configuration.' ;;
     ru:reinstall_unsafe) _f='Не удалось подтвердить параметры прежней установки или один из путей уже занят. Проверьте TOML, файлы службы и каталог восстановления.' ;;
@@ -740,6 +761,10 @@ mask() {
 # ═════════════════════════════════════════════════════════════════════════════
 
 cleanup() {
+  if [ -n "$PENDING_LOCK_PID" ]; then
+    : >"$TEMP_DIR/pending-release"
+    wait "$PENDING_LOCK_PID" || :
+  fi
   release_worker_guard
   if [ -n "$UPDATE_STAGED" ]; then $SUDO rm -f "$UPDATE_STAGED" || true; fi
   if [ -n "$UPDATE_RESTORE" ]; then $SUDO rm -f "$UPDATE_RESTORE" || true; fi
@@ -1300,6 +1325,8 @@ telemt_binary_usable() {
 # install_hint CMD — the package-manager one-liner for a missing tool.
 install_hint() {
   case "$1" in
+    flock)
+      case "$PKG" in apt|dnf|yum) set -- util-linux ;; esac ;;
     install|timeout|readlink|sha256sum|stat)
       if [ "$PKG" = opkg ] || [ -f "$OPENWRT_RELEASE" ]; then set -- "coreutils-$1"; else set -- coreutils; fi ;;
   esac
@@ -1370,6 +1397,7 @@ detect_all() {
   detect_libc
   detect_init
   apply_layout
+  handle_pending_install
   use_reinstall_layout || die "$(t reinstall_receipt_invalid "$REINSTALL_DIR")"
   # Installation/update defers schema recognition to the verified Go parser.
   EXISTING="none"
@@ -1997,6 +2025,7 @@ worker_prepare_directory() {
       $SUDO mkdir -m 0700 "$WORKER_STATE_DIR" || return 1
       $SUDO chown "$SYSTEM_USER:$(owner_group "$SYSTEM_USER")" "$WORKER_STATE_DIR" || return 1
     fi
+    record_pending_directory "$WORKER_STATE_DIR" || return 1
   fi
   # Pin the directory for the mode change. An existing foreign directory is
   # never adopted. Root-run profiles also require protected ancestors above.
@@ -2661,7 +2690,7 @@ check_prereqs() {
       sudo -v || die "$(t need_root)"
     fi
   fi
-  set -- install timeout readlink stat
+  set -- install timeout readlink stat flock sha256sum
   if ! has curl && ! has wget; then set -- "$@" curl; fi
   if [ -z "$BINARY_FILE" ]; then
     set -- "$@" tar
@@ -3346,6 +3375,20 @@ validate_panel_directory() {
   fi
 }
 
+canonicalize_install_paths() {
+  BIN_DIR=$(privilege_canonical_path "$BIN_DIR") || return 1
+  PANEL_BIN="$BIN_DIR/$(basename "$PANEL_BIN")"
+  telemt_binary_parent=$(privilege_canonical_path "$(dirname "$TELEMT_BIN")") || return 1
+  TELEMT_BIN="${telemt_binary_parent%/}/$(basename "$TELEMT_BIN")"
+  DATA_DIR=$(privilege_canonical_path "$DATA_DIR") && CONFIG_DIR=$(privilege_canonical_path "$CONFIG_DIR") || return 1
+  config_file_parent=$(privilege_canonical_path "$(dirname "$CONFIG_FILE")") || return 1
+  CONFIG_FILE="${config_file_parent%/}/$(basename "$CONFIG_FILE")"
+  if [ "$RUN_AS" = user ] && [ "$WORKER_PROTOCOL" != 1 ]; then
+    POLICY_FILE="$(privilege_canonical_path "$(dirname "$POLICY_FILE")")/$(basename "$POLICY_FILE")"
+    HELPER_FILE="$(privilege_canonical_path "$(dirname "$HELPER_FILE")")/$(basename "$HELPER_FILE")"
+  fi
+}
+
 setup_dirs() {
   validate_privilege_placement || return 1
   validate_runtime_directories
@@ -3354,29 +3397,25 @@ setup_dirs() {
     _owner="$SYSTEM_USER"
   fi
   _grp=$(owner_group "$_owner")
-  run mkdir -p "$BIN_DIR" "$CONFIG_DIR" "$DATA_DIR/staging"
+  run mkdir -p "$BIN_DIR"
+  for _runtime in "$CONFIG_DIR" "$DATA_DIR" "$DATA_DIR/staging"; do
+    if ! $SUDO test -d "$_runtime"; then
+      run mkdir -p "$(dirname "$_runtime")" && run mkdir "$_runtime" || return 1
+      record_pending_directory "$_runtime" || return 1
+    fi
+  done
   if [ "$INIT" = "entware" ]; then
     run mkdir -p "$(dirname "$PID_FILE")" "$(dirname "$LOG_FILE")"
   fi
-  run chown "$_owner:$_grp" "$CONFIG_DIR" "$DATA_DIR" "$DATA_DIR/staging"
-  run chmod 0750 "$CONFIG_DIR" "$DATA_DIR" "$DATA_DIR/staging"
+  # Pin the directory before changing its metadata, including on interrupted
+  # setup where the service account can already write the parent of staging.
+  for _runtime in "$CONFIG_DIR" "$DATA_DIR" "$DATA_DIR/staging"; do
+    # shellcheck disable=SC2016
+    run sh -ec 'cd -P "$1" && [ "$(pwd -P)" = "$1" ] && chown "$2" . && chmod 0750 .' prepare-dir "$_runtime" "$_owner:$_grp" || return 1
+  done
   if [ "$RUN_AS" = user ] && [ "$WORKER_PROTOCOL" != 1 ]; then
     ensure_privilege_directory "$(dirname "$POLICY_FILE")" 0700 || return 1
     ensure_privilege_directory "$(dirname "$HELPER_FILE")" 0755 || return 1
-  fi
-  if [ "$DRY_RUN" != 1 ]; then
-    BIN_DIR=$($SUDO readlink -f "$BIN_DIR") || return 1
-    PANEL_BIN="$BIN_DIR/$(basename "$PANEL_BIN")"
-    telemt_binary_parent=$(privilege_canonical_path "$(dirname "$TELEMT_BIN")") || return 1
-    TELEMT_BIN="${telemt_binary_parent%/}/$(basename "$TELEMT_BIN")"
-    DATA_DIR=$($SUDO readlink -f "$DATA_DIR") || return 1
-    CONFIG_DIR=$($SUDO readlink -f "$CONFIG_DIR") || return 1
-    config_file_parent=$($SUDO readlink -f "$(dirname "$CONFIG_FILE")") || return 1
-    CONFIG_FILE="${config_file_parent%/}/$(basename "$CONFIG_FILE")"
-    if [ "$RUN_AS" = user ] && [ "$WORKER_PROTOCOL" != 1 ]; then
-      POLICY_FILE="$($SUDO readlink -f "$(dirname "$POLICY_FILE")")/$(basename "$POLICY_FILE")"
-      HELPER_FILE="$($SUDO readlink -f "$(dirname "$HELPER_FILE")")/$(basename "$HELPER_FILE")"
-    fi
   fi
   case "$INIT" in
     openrc|sysvinit|entware)
@@ -3491,7 +3530,9 @@ fetch_release() {
 }
 
 install_binary() {
-  if [ "$DRY_RUN" = 1 ]; then
+  if [ "$RC4_BINARY_ONLY" = 1 ]; then
+    if ! rc4_panel_binary || ! $SUDO cmp -s "$STAGED_BIN" "$PANEL_BIN" || ! pending_install_idle; then die "$(t pending_conflict "$PANEL_BIN")"; fi
+  elif [ "$DRY_RUN" = 1 ]; then
     run install -m 0755 "$STAGED_BIN" "$PANEL_BIN"
   elif [ "$FRESH_FILE_ACTION" = rollback ]; then
     reinstall_trusted_parent "$PANEL_BIN" || return 1
@@ -3520,7 +3561,11 @@ write_config() {
   if [ "$RUN_AS" = "user" ]; then
     _owner="$SYSTEM_USER"
   fi
-  gen_config >"$TEMP_DIR/install.toml" || return 1
+  if [ -n "$PENDING_INSTALL" ]; then
+    cp "$PENDING_SOURCE/config" "$TEMP_DIR/install.toml" || return 1
+  else
+    gen_config >"$TEMP_DIR/install.toml" || return 1
+  fi
   if ! cmp -s "$TEMP_DIR/fresh.toml" "$TEMP_DIR/install.toml"; then
     (cd "$TEMP_DIR" && timeout 15 "$STAGED_BIN" config check --format current --config "$TEMP_DIR/install.toml") || die "$(t fresh_config_failed)"
   fi
@@ -3667,7 +3712,11 @@ install_service() {
     _fresh_service="$TEMP_DIR/fresh-service"
     gen_service >"$_fresh_service" || return 1
   fi
-  write_root_file "$SERVICE_FILE" "$_mode" <"$_fresh_service" || return 1
+  if [ -n "$PENDING_INSTALL" ]; then
+    reinstall_trusted_parent "$SERVICE_FILE" && publish_new_install_file "$_fresh_service" "$SERVICE_FILE" 0 0 "$_mode" || return 1
+  else
+    write_root_file "$SERVICE_FILE" "$_mode" <"$_fresh_service" || return 1
+  fi
   # The complete fresh installation can now be retried or removed even if
   # enablement, firewall configuration or the readiness check subsequently fails.
   if [ "$FRESH_FILE_ACTION" = rollback ]; then
@@ -3765,9 +3814,11 @@ validate_runtime_directories() {
     [ -n "$_runtime_dir" ] || continue
     config_path_ok "$_runtime_dir" || die "$(t unsafe_directory "$_runtime_dir")"
     validate_panel_directory "$_runtime_dir"
-    if privilege_directory_contains "$_runtime_dir" "$REINSTALL_DIR" || privilege_directory_contains "$REINSTALL_DIR" "$_runtime_dir"; then
-      die "$(t unsafe_directory "$_runtime_dir")"
-    fi
+    for _receipt in "$REINSTALL_DIR" "$REINSTALL_DIR.pending"; do
+      if privilege_directory_contains "$_runtime_dir" "$_receipt" || privilege_directory_contains "$_receipt" "$_runtime_dir"; then
+        die "$(t unsafe_directory "$_runtime_dir")"
+      fi
+    done
     for _reserved in "$TELEMT_CONFIG" "$TELEMT_BIN" "$PANEL_BIN" "$SERVICE_FILE" "$SUDOERS_FILE"; do
       [ -n "$_reserved" ] || continue
       if privilege_directory_contains "$_runtime_dir" "$_reserved"; then
@@ -3789,6 +3840,7 @@ validate_fresh_service_target() {
   fi
   _fresh_worker_service="$(dirname "$SERVICE_FILE")/$_fresh_worker_name"
   for _fresh_target in "$PANEL_BIN" "$PANEL_BIN.start" "$SUDOERS_FILE" "$_fresh_worker_service" "$HELPER_FILE" "$POLICY_FILE"; do
+    if [ "$_fresh_target" = "$PANEL_BIN" ] && [ "$RC4_BINARY_ONLY" = 1 ]; then continue; fi
     if $SUDO test -e "$_fresh_target" || $SUDO test -L "$_fresh_target"; then
       die "$(t install_file_exists "$_fresh_target" "$CONFIG_FILE")"
     fi
@@ -4023,9 +4075,9 @@ validate_retained_service() {
       return 0
     fi
   fi
-  if [ -z "$SERVICE_FILE" ] || [ ! -f "$SERVICE_FILE" ]; then die "$(t update_preflight_failed)"; fi
+  if [ -z "$SERVICE_FILE" ] || [ ! -f "$SERVICE_FILE" ]; then die "$(t panel_service_missing "$SERVICE_FILE" "$PANEL_BIN")"; fi
   if ! retained_service_uses_config; then
-    die "$(t update_preflight_failed)"
+    die "$(t panel_service_mismatch "$SERVICE_FILE" "$PANEL_BIN" "$CONFIG_FILE")"
   fi
 }
 
@@ -4065,7 +4117,522 @@ restart_retained_panel() {
   run $_restart
 }
 
-# Existing installations retain config/unit/sudoers; only the binary changes.
+# Keep the exact approved file images until the main service has been published.
+# The plan contains paths and numeric ownership as data. Never source it.
+record_pending_directory() {
+  [ -n "$PENDING_INSTALL" ] || return 0
+  _created_id=$($SUDO stat -c '%d:%i' "$1") || return 1
+  # shellcheck disable=SC2016
+  printf '%s %s\n' "$_created_id" "$1" | $SUDO sh -ec 'umask 077; cat >>"$1/created-dirs"' record "$PENDING_INSTALL"
+}
+
+pending_role() {
+  config_path_ok "$2" || return 1
+  printf '%s %s %s %s %s\n' "$1" "$2" "$3" "$4" "$5" >>"$PENDING_SOURCE/plan"
+}
+
+prepare_pending_install() {
+  PENDING_SOURCE="$TEMP_DIR/pending-install"
+  mkdir -m 0700 "$PENDING_SOURCE" || return 1
+  _account=root
+  if [ "$RUN_AS" = user ]; then _account=$SYSTEM_USER; fi
+  _uid=$(id -u "$_account") && _gid=$(id -g "$_account") || return 1
+  sha256_of "$STAGED_BIN" >"$PENDING_SOURCE/binary.sha256" && cp "$1" "$PENDING_SOURCE/config" || return 1
+  pending_role binary "$PANEL_BIN" 755 0 0 && pending_role config "$CONFIG_FILE" 600 "$_uid" "$_gid" || return 1
+  _unit_mode=755
+  if [ "$INIT" = systemd ]; then _unit_mode=644; fi
+  if [ "$WORKER_PROTOCOL" = 1 ]; then
+    worker_layout && gen_panel_launcher >"$PENDING_SOURCE/launcher" && gen_updater_service >"$PENDING_SOURCE/updater" &&
+      gen_worker_registration >"$PENDING_SOURCE/registration" || return 1
+    pending_role launcher "$PANEL_LAUNCH_BIN" 755 0 0 && pending_role updater "$WORKER_SERVICE_FILE" "$_unit_mode" 0 0 &&
+      pending_role registration "$WORKER_STATE_DIR/registration.json" 600 "$_uid" "$_gid" || return 1
+  elif [ "$RUN_AS" = user ]; then
+    gen_privileged_policy >"$PENDING_SOURCE/policy" || return 1
+    pending_role helper "$HELPER_FILE" 755 0 0 && pending_role policy "$POLICY_FILE" 600 0 0 || return 1
+  fi
+  if [ "$RUN_AS" = user ]; then
+    gen_sudoers >"$PENDING_SOURCE/sudoers" && pending_role sudoers "$SUDOERS_FILE" 440 0 0 || return 1
+    if has visudo; then $SUDO visudo -cf "$PENDING_SOURCE/sudoers" >/dev/null || return 1; fi
+  fi
+  gen_service >"$PENDING_SOURCE/service" && pending_role service "$SERVICE_FILE" "$_unit_mode" 0 0 || return 1
+  printf '%s\n' telemt-panel-pending-v1 "$INIT" "$CONFIG_DIR" "$DATA_DIR" "$SERVICE_NAME" "$_account" "$INSTALLED_TAG" "$BUILD_VARIANT" \
+    "$LISTEN" "$TLS_MODE" "$BASE_PATH" "$TELEMT_BIN" "$TELEMT_CONFIG" >"$PENDING_SOURCE/layout" || return 1
+  cp "$TEMP_DIR/pending-dirs" "$PENDING_SOURCE/dirs"
+}
+
+lock_pending_install() {
+  ensure_temp_dir
+  require_tools flock
+  _lock_identity=$($SUDO stat -c '%d:%i' "$1") || return 1
+  # The root process locks the private directory inode. EOF releases it if
+  # the installer is killed, including while the directory is being renamed.
+  # shellcheck disable=SC2016
+  (while [ ! -e "$TEMP_DIR/pending-release" ] && kill -0 "$$" 2>/dev/null; do sleep 1; done) |
+    $SUDO sh -ec '
+      cd -P "$1"; exec 9<.
+      for delay in 1 2 3; do flock -n 9 && { echo ready; exec cat >/dev/null; }; sleep 1; done
+      exit 1
+    ' pending-lock "$1" >"$TEMP_DIR/pending-ready" &
+  PENDING_LOCK_PID=$!
+  _wait=0
+  while [ ! -s "$TEMP_DIR/pending-ready" ]; do
+    kill -0 "$PENDING_LOCK_PID" 2>/dev/null && [ "$_wait" -lt 5 ] || return 1
+    _wait=$((_wait + 1)); sleep 1
+  done
+  [ "$($SUDO stat -c '%d:%i' "$1")" = "$_lock_identity" ]
+}
+
+publish_pending_install() {
+  _pending="$REINSTALL_DIR.pending"
+  reinstall_trusted_parent "$_pending" || return 1
+  _stage=$($SUDO mktemp -d "$_pending.XXXXXX") || return 1
+  for _image in "$PENDING_SOURCE"/*; do
+    if ! $SUDO install -m 0600 "$_image" "$_stage/"; then $SUDO rm -rf "$_stage"; return 1; fi
+  done
+  if ! { lock_pending_install "$_stage" && $SUDO mv -T "$_stage" "$_pending"; }; then
+    $SUDO rm -rf "$_stage"; return 1
+  fi
+  PENDING_INSTALL=$_pending
+  $SUDO sync -f "$PENDING_INSTALL" || $SUDO sync
+}
+
+save_pending_install() {
+  prepare_pending_install "$1" && publish_pending_install || return 1
+  if $SUDO test -e "$CONFIG_FILE" || $SUDO test -L "$CONFIG_FILE" || ! (validate_fresh_service_target); then
+    retire_pending_install
+    return 1
+  fi
+}
+
+prepare_fresh_install() {
+  if [ "$DRY_RUN" != 1 ]; then canonicalize_install_paths || die "$(t reinstall_unsafe)"; fi
+  if ! validate_privilege_placement || ! validate_runtime_directories; then die "$(t reinstall_unsafe)"; fi
+  : >"$TEMP_DIR/pending-dirs"
+  set -- "$DATA_DIR/staging" "$DATA_DIR" "$CONFIG_DIR"
+  if [ "$WORKER_PROTOCOL" = 1 ]; then
+    if [ "$INIT" = procd ]; then set -- "$CONFIG_DIR/updater" "$@"; else set -- "$DATA_DIR/updater" "$@"; fi
+  fi
+  for _dir do
+    if ! $SUDO test -d "$_dir"; then printf '%s\n' "$_dir" >>"$TEMP_DIR/pending-dirs"; fi
+  done
+  if [ "$DRY_RUN" != 1 ]; then
+    if [ "$RC4_BINARY_ONLY" = 1 ]; then INSTALLED_TAG=v1.0.0-rc.4; fi
+    gen_config >"$TEMP_DIR/pending.toml"
+    save_pending_install "$TEMP_DIR/pending.toml" || die "$(t pending_conflict "$REINSTALL_DIR.pending")"
+  fi
+  setup_dirs
+  if [ -n "$PENDING_INSTALL" ]; then $SUDO install -m 0600 /dev/null "$PENDING_INSTALL/directories-ready"; fi
+}
+
+retire_pending_install() {
+  _retired=$($SUDO mktemp -d "$PENDING_INSTALL.done.XXXXXX") || return 1
+  $SUDO mv -T "$PENDING_INSTALL" "$_retired" || return 1
+  PENDING_INSTALL=""
+  $SUDO rm -rf "$_retired"
+}
+
+# A missing local unit can still be provided by a distribution, by a systemd
+# generator, or have live processes. Never replace or signal such a service.
+pending_install_idle() {
+  if [ "$INIT" = systemd ]; then
+    for _unit in "$SERVICE_FILE" "$WORKER_SERVICE_FILE"; do
+      [ -n "$_unit" ] || continue
+      _name=$(basename "$_unit")
+      _load=$($SUDO systemctl show --property=LoadState --value "$_name") || [ "$?" = 4 ] || return 1
+      case "$_load" in
+        not-found) ;;
+        loaded)
+          [ -n "$PENDING_INSTALL" ] || $SUDO test -f "$_unit" || return 1
+          [ "$($SUDO systemctl show --property=FragmentPath --value "$_name")" = "$_unit" ] || return 1 ;;
+        *) return 1 ;;
+      esac
+      _active=$($SUDO systemctl show --property=ActiveState --value "$_name") || [ "$?" = 4 ] || return 1
+      [ "$_active" = inactive ] || return 1
+      _dropins=$($SUDO systemctl show --property=DropInPaths --value "$_name") || [ "$?" = 4 ] || return 1
+      [ -z "$_dropins" ] || return 1
+    done
+  fi
+  # Check manually launched panels too, including the old inode after rename.
+  # shellcheck disable=SC2016
+  $SUDO sh -ec '
+    test -d /proc/self/fd || exit 1
+    for exe in /proc/[0-9]*/exe; do
+      [ "$exe" -ef "$1" ] && exit 1
+      case "$(readlink "$exe" 2>/dev/null || :)" in "$1"|"$1 (deleted)") exit 1 ;; esac
+    done
+    exit 0
+  ' pending-idle "$PANEL_BIN"
+}
+
+pending_file_matches() {
+  _legacy_image=0
+  # An ordinary fresh install can still have a staging hard link after SIGKILL.
+  ! $SUDO test -L "$_dst" && $SUDO test -f "$_dst" &&
+    [ "$($SUDO stat -c '%u:%g:%a' "$_dst")" = "$_uid:$_gid:$_mode" ] || return 1
+  _digest=$(reinstall_as_owner "$_uid" "$_gid" timeout 15 sha256sum "$_dst") || return 1
+  case "$_role" in
+    binary|helper) _expected=$(cat "$PENDING_SOURCE/binary.sha256") ;;
+    *) _expected=$(sha256_of "$PENDING_SOURCE/$_role") ;;
+  esac
+  [ "${_digest%% *}" != "$_expected" ] || return 0
+  [ -f "$PENDING_SOURCE/rc4-$_role" ] && [ "${_digest%% *}" = "$(sha256_of "$PENDING_SOURCE/rc4-$_role")" ] || return 1
+  _legacy_image=1
+}
+
+pending_files() {
+  _plan="$PENDING_SOURCE/plan"
+  if [ "$1" = purge ]; then
+    _plan="$TEMP_DIR/purge-plan"
+    awk '{roles[NR]=$0} END {for (i=NR;i>0;i--) print roles[i]}' "$PENDING_SOURCE/plan" >"$_plan" || return 1
+  fi
+  while read -r _role _dst _mode _uid _gid; do
+    config_path_ok "$_dst" || return 1
+    case "$_role" in binary|helper) _payload=${STAGED_BIN:-} ;; *) _payload="$PENDING_SOURCE/$_role"; [ -f "$_payload" ] || return 1 ;; esac
+    if [ "$1" != install ] && ! $SUDO test -e "$_dst" && ! $SUDO test -L "$_dst"; then continue; fi
+    _writer=$_uid
+    if reinstall_trusted_parent "$_dst"; then _writer=0
+    elif [ "$_uid" = 0 ]; then return 1; fi
+    if $SUDO test -e "$_dst" || $SUDO test -L "$_dst"; then
+      pending_file_matches || { warn "$(t pending_conflict "$_dst")"; return 1; }
+      if [ "$1" = purge ]; then reinstall_as_owner "$_writer" "$_gid" rm -f "$_dst" || return 1; fi
+      if [ "$1" = install ] && [ "$_legacy_image" = 1 ]; then
+        publish_root_file "$_payload" "$_dst" "$_mode" || return 1
+      fi
+    elif [ "$1" = install ]; then
+      publish_new_install_file "$_payload" "$_dst" "$_writer" "$_gid" "$_mode" "$_uid" || return 1
+    fi
+  done <"$_plan"
+}
+
+pending_guard() {
+  if ! $SUDO test -d "$WORKER_STATE_DIR"; then
+    [ "$CMD" = install ] || return 0
+    worker_prepare_directory || return 1
+  fi
+  if [ "$RUN_AS" = root ]; then reinstall_trusted_parent "$WORKER_STATE_DIR/operation.lock" || return 1; fi
+  ! $SUDO test -L "$WORKER_STATE_DIR/operation.lock" || return 1
+  # Only unlink a lock that recovery itself created, even across a retry.
+  if ! $SUDO test -e "$WORKER_STATE_DIR/operation.lock"; then
+    # shellcheck disable=SC2016
+    _identity=$(worker_as_owner sh -ec '
+      cd -P "$1" && [ "$(pwd -P)" = "$1" ] && [ ! -L operation.lock ] || exit 1
+      umask 077; set -C; : >operation.lock
+      stat -c %d:%i operation.lock
+    ' pending-lock "$WORKER_STATE_DIR") || return 1
+    printf '%s\n' "$_identity" >"$TEMP_DIR/guard-inode" && $SUDO install -m 0600 "$TEMP_DIR/guard-inode" "$PENDING_INSTALL/guard-inode" || return 1
+  fi
+  if [ -n "$STAGED_BIN" ]; then acquire_worker_guard; return; fi
+  ! $SUDO test -e "$WORKER_STATE_DIR/state.json" && ! $SUDO test -L "$WORKER_STATE_DIR/state.json" || return 1
+  worker_as_owner flock -n "$WORKER_STATE_DIR/operation.lock" sh -c :
+}
+
+clean_pending_links() {
+  $SUDO test -f "$PENDING_INSTALL/links" || return 0
+  $SUDO cat "$PENDING_INSTALL/links" >"$TEMP_DIR/pending-links" || return 1
+  while read -r _writer _link_gid _link _target _inode; do
+    [ "$(dirname "$_link")" = "$(dirname "$_target")" ] || return 1
+    if [ "$_writer" = 0 ]; then reinstall_trusted_parent "$_link" || return 1; fi
+    case "$(basename "$_link")" in .telemt-panel-restore.??????) ;; *) return 1 ;; esac
+    [ "$(reinstall_as_owner "$_writer" "$_link_gid" stat -c '%d:%i' "$_link" 2>/dev/null)" = "$_inode" ] || continue
+    reinstall_as_owner "$_writer" "$_link_gid" rm -f "$_link" || return 1
+  done <"$TEMP_DIR/pending-links"
+}
+
+recover_pending_install() {
+  awk '
+    NF != 5 || $1 !~ /^(binary|config|service|launcher|updater|registration|helper|policy|sudoers)$/ ||
+      $3 !~ /^(440|600|644|755)$/ || $4 !~ /^[0-9]+$/ || $5 !~ /^[0-9]+$/ {exit 1}
+    roles[$1]++ || destinations[$2]++ {exit 1}
+    END {if (!roles["binary"] || !roles["config"] || !roles["service"]) exit 1}
+  ' "$PENDING_SOURCE/plan" || return 1
+  _binary_hash=$(cat "$PENDING_SOURCE/binary.sha256") || return 1
+  [ "${#_binary_hash}" = 64 ] || return 1
+  case "$_binary_hash" in *[!0-9a-f]*) return 1 ;; esac
+  {
+    read -r _format && read -r _init && read -r _config_dir && read -r _data_dir && read -r SERVICE_NAME &&
+      read -r _account && read -r _tag && read -r _variant && read -r LISTEN && read -r TLS_MODE && read -r BASE_PATH &&
+      read -r TELEMT_BIN && read -r _telemt_config
+  } <"$PENDING_SOURCE/layout" || return 1
+  [ "$_format" = telemt-panel-pending-v1 ] && [ "$INIT" = "$_init" ] || return 1
+  [ -z "${TP_CONFIG_DIR:-}" ] || [ "$CONFIG_DIR" = "$_config_dir" ] || return 1
+  [ -z "${TP_DATA_DIR:-}" ] || [ "$(privilege_canonical_path "$DATA_DIR")" = "$_data_dir" ] || return 1
+  [ -z "${TP_TELEMT_CONFIG:-}" ] || [ "$TELEMT_CONFIG" = "$_telemt_config" ] || return 1
+  TELEMT_CONFIG=$_telemt_config
+  CONFIG_DIR=$_config_dir; DATA_DIR=$_data_dir
+  _config_file=$(awk '$1=="config" {print $2}' "$PENDING_SOURCE/plan")
+  [ -z "${TP_CONFIG_FILE:-}" ] || [ "$CONFIG_FILE" = "$_config_file" ] || return 1
+  CONFIG_FILE=$_config_file
+  PANEL_BIN=$(awk '$1=="binary" {print $2}' "$PENDING_SOURCE/plan")
+  BIN_DIR=$(dirname "$PANEL_BIN")
+  SERVICE_FILE=$(awk '$1=="service" {print $2}' "$PENDING_SOURCE/plan")
+  WORKER_SERVICE_FILE=$(awk '$1=="updater" {print $2}' "$PENDING_SOURCE/plan")
+  _registration=$(awk '$1=="registration" {print $2}' "$PENDING_SOURCE/plan")
+  for _dir in "$BIN_DIR" "$CONFIG_DIR" "$DATA_DIR" "$DATA_DIR/staging"; do
+    config_path_ok "$_dir" && [ "$(privilege_canonical_path "$_dir")" = "$_dir" ] || return 1
+  done
+  while IFS= read -r _dir; do
+    case "$_dir" in "$CONFIG_DIR"|"$DATA_DIR"|"$DATA_DIR/staging"|"${_registration%/*}") ;; *) return 1 ;; esac
+  done <"$PENDING_SOURCE/dirs"
+  RUN_AS=root
+  if [ "$_account" != root ]; then SYSTEM_USER=$_account; RUN_AS=user; fi
+  [ "$(id -u "$_account"):$(id -g "$_account")" = "$(awk '$1=="config" {print $4 ":" $5}' "$PENDING_SOURCE/plan")" ] || return 1
+  if [ "$CMD" = install ]; then
+    if [ -n "$REQ_VERSION" ] && [ "$REQ_VERSION" != "$_tag" ]; then die "$(t pending_version "$_tag")"; fi
+    [ -z "$BUILD_VARIANT" ] || [ "$BUILD_VARIANT" = "$_variant" ] || return 1
+  fi
+  pending_install_idle && pending_files check || return 1
+  STAGED_BIN=""
+  if [ -n "$BINARY_FILE" ]; then
+    fetch_release
+    [ "$(sha256_of "$STAGED_BIN")" = "$(cat "$PENDING_SOURCE/binary.sha256")" ] || die "$(t pending_conflict "$BINARY_FILE")"
+  elif $SUDO test -f "$PANEL_BIN"; then STAGED_BIN=$PANEL_BIN
+  elif [ "$CMD" = install ]; then
+    [ "$_tag" != local ] || die "$(t remove_parser)"
+    REQ_VERSION=$_tag; BUILD_VARIANT=$_variant
+    fetch_release
+    [ "$(sha256_of "$STAGED_BIN")" = "$(cat "$PENDING_SOURCE/binary.sha256")" ] || return 1
+  fi
+  say "$(t pending_install)"
+  while read -r _role _dst _rest; do
+    if [ "$CMD" != purge ] || $SUDO test -e "$_dst"; then kv "$_role" "$_dst"; fi
+  done <"$PENDING_SOURCE/plan"
+  if [ "$CMD" = purge ]; then
+    confirm_danger pending_purge_q || return 0
+  else
+    confirm continue_q || return 0
+  fi
+  [ "$DRY_RUN" != 1 ] || return 0
+  if [ -z "$PENDING_INSTALL" ]; then
+    publish_pending_install || return 1
+    if $SUDO test -e "$SERVICE_FILE" || $SUDO test -L "$SERVICE_FILE"; then retire_pending_install; return 1; fi
+  fi
+  # Recheck after confirmation and acquiring the on-disk receipt lock.
+  pending_install_idle && pending_files check || return 1
+  if [ "$CMD" = install ] && { ! $SUDO test -f "$PENDING_INSTALL/directories-ready" ||
+    ! $SUDO test -d "$DATA_DIR/staging" || ! $SUDO test -d "$CONFIG_DIR"; }; then
+    WORKER_PROTOCOL=0
+    if [ -n "$_registration" ]; then WORKER_PROTOCOL=1; fi
+    setup_dirs && $SUDO install -m 0600 /dev/null "$PENDING_INSTALL/directories-ready" || return 1
+  fi
+  if [ "$CMD" = install ] && [ -f "$PENDING_SOURCE/sudoers" ] && ! $SUDO test -d "$(dirname "$SUDOERS_FILE")"; then
+    reinstall_trusted_parent "$(dirname "$SUDOERS_FILE")" && ensure_privilege_directory "$(dirname "$SUDOERS_FILE")" 0755 || return 1
+  fi
+  if [ -n "$_registration" ]; then
+    WORKER_STATE_DIR=${_registration%/*}
+    pending_guard || return 1
+  fi
+  clean_pending_links || return 1
+  if [ "$CMD" = purge ] && $SUDO test -f "$SERVICE_FILE"; then
+    stop_and_disable_service || return 1
+  fi
+  : >"$TEMP_DIR/new-install-files"
+  pending_files "$CMD" || return 1
+  if [ "$CMD" = purge ]; then
+    if [ -n "$_registration" ] && $SUDO test -f "$PENDING_INSTALL/guard-inode" &&
+      [ "$($SUDO cat "$PENDING_INSTALL/guard-inode")" = "$($SUDO stat -c '%d:%i' "$WORKER_STATE_DIR/operation.lock" 2>/dev/null)" ] &&
+      ! $SUDO test -s "$WORKER_STATE_DIR/operation.lock"; then
+      worker_as_owner rm -f "$WORKER_STATE_DIR/operation.lock" || return 1
+    fi
+    while IFS= read -r _dir; do
+      if ! $SUDO test -d "$_dir" || ! $SUDO test -f "$PENDING_INSTALL/created-dirs"; then continue; fi
+      _dir_id=$($SUDO stat -c '%d:%i' "$_dir") || return 1
+      $SUDO grep -Fxq "$_dir_id $_dir" "$PENDING_INSTALL/created-dirs" || continue
+      if reinstall_trusted_parent "$_dir"; then $SUDO rmdir "$_dir" 2>/dev/null || :
+      elif [ "$_dir" = "$DATA_DIR" ] && purge_data_parent_safe; then $SUDO rmdir "$_dir" 2>/dev/null || :
+      elif [ "$RUN_AS" = user ]; then worker_as_owner rmdir "$_dir" 2>/dev/null || :; fi
+    done <"$PENDING_SOURCE/dirs"
+    worker_reload_services && retire_pending_install || return 1
+    if $SUDO test -d "$DATA_DIR"; then ok "$(t u_purged_partial "$DATA_DIR")"; else ok "$(t u_purged)"; fi
+    return 0
+  fi
+  finish_new_install_files commit && worker_reload_services && enable_panel_service && retire_pending_install || return 1
+  release_worker_guard
+  configure_firewall && start_service || return 1
+  ok "$(t reinstall_done)"
+}
+
+handle_pending_install() {
+  _pending="$REINSTALL_DIR.pending"
+  if $SUDO test -e "$_pending" || $SUDO test -L "$_pending"; then
+    if ! { reinstall_trusted_parent "$_pending" && ! $SUDO test -L "$_pending" &&
+      [ "$($SUDO stat -c '%u:%a' "$_pending")" = 0:700 ] && lock_pending_install "$_pending"; }; then die "$(t pending_conflict "$_pending")"; fi
+    PENDING_INSTALL=$_pending
+    ensure_temp_dir
+    if $SUDO test -f "$_pending/binary-only"; then
+      [ "$CMD" = purge ] || die "$(t pending_finish_purge)"
+      purge_rc4_binary || die "$(t pending_conflict "$PANEL_BIN")"
+      exit 0
+    fi
+    PENDING_SOURCE="$TEMP_DIR/pending-install"
+    mkdir -m 0700 "$PENDING_SOURCE"
+    for _image in plan layout dirs binary.sha256 config service launcher updater registration sudoers policy rc4-launcher rc4-updater; do
+      if $SUDO test -e "$_pending/$_image"; then
+        if ! reinstall_trusted_file "$_pending/$_image" || ! $SUDO cat "$_pending/$_image" >"$PENDING_SOURCE/$_image"; then die "$(t pending_conflict "$_pending/$_image")"; fi
+      fi
+    done
+    recover_pending_install || die "$(t pending_conflict "$_pending")"
+    exit 0
+  fi
+  # An uninstall receipt remains authoritative if an earlier removal stopped.
+  if $SUDO test -e "$REINSTALL_DIR" || $SUDO test -L "$REINSTALL_DIR" ||
+    $SUDO test -e "$SERVICE_FILE" || $SUDO test -L "$SERVICE_FILE" || ! rc4_panel_binary; then return 0; fi
+  if ! $SUDO test -e "$CONFIG_FILE" && ! $SUDO test -L "$CONFIG_FILE"; then
+    rc4_binary_alone || die "$(t pending_conflict "$PANEL_BIN")"
+    if [ "$CMD" = install ]; then
+      [ -z "$REQ_VERSION" ] || [ "$REQ_VERSION" = v1.0.0-rc.4 ] || die "$(t pending_version v1.0.0-rc.4)"
+      [ -z "$BUILD_VARIANT" ] || [ "$BUILD_VARIANT" = "$RC4_VARIANT" ] || die "$(t pending_conflict "$PANEL_BIN")"
+      if [ -n "$BINARY_FILE" ] && ! $SUDO cmp -s "$BINARY_FILE" "$PANEL_BIN"; then die "$(t pending_conflict "$BINARY_FILE")"; fi
+      RC4_BINARY_ONLY=1; PANEL_LAUNCH_BIN=""; BINARY_FILE="$PANEL_BIN"; BUILD_VARIANT=$RC4_VARIANT
+      return 0
+    fi
+    purge_rc4_binary || die "$(t pending_conflict "$PANEL_BIN")"
+    exit 0
+  fi
+  _legacy_status=0
+  (recover_rc4_install) || _legacy_status=$?
+  case "$_legacy_status" in 0) exit 0 ;; 2) return 0 ;; *) die "$(t pending_conflict "$SERVICE_FILE")" ;; esac
+}
+
+rc4_binary_alone() {
+  worker_layout || return 1
+  for _role_file in "$CONFIG_FILE" "$SERVICE_FILE" "$PANEL_BIN.start" "$WORKER_SERVICE_FILE" "$SUDOERS_FILE" "$HELPER_FILE" "$POLICY_FILE" "$PANEL_BIN.bak"; do
+    if $SUDO test -e "$_role_file" || $SUDO test -L "$_role_file"; then return 1; fi
+  done
+  rc4_service_paths_clear && pending_install_idle
+}
+
+# Without a receipt a different, currently stopped system service can still
+# own this executable. Consult the native service directories before adoption.
+rc4_service_paths_clear() {
+  case "$INIT" in
+    systemd) set -- /etc/systemd/system /run/systemd/system /run/systemd/transient /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system ;;
+    entware) set -- /opt/etc/init.d ;;
+    *) set -- /etc/init.d ;;
+  esac
+  ensure_temp_dir
+  for _service_dir do
+    $SUDO test -d "$_service_dir" || continue
+    _service_dir=$($SUDO readlink -f "$_service_dir") || return 1
+    # shellcheck disable=SC2016
+    $SUDO find "$_service_dir" -type f -exec awk -v init="$INIT" -v panel="$PANEL_BIN" -v launcher="$PANEL_BIN.start" \
+      -v service="$SERVICE_FILE" -v worker="$WORKER_SERVICE_FILE" '
+      FILENAME == service || FILENAME == worker || /^[ \t]*#/ {next}
+      init == "systemd" && !/^[ \t]*Exec[A-Za-z]+=/ {next}
+      {for (i=1;i<=NF;i++) {
+        arg=$i; sub(/^[^= \t]*=/,"",arg); gsub(/^["\047]|["\047]$/,"",arg)
+        if (init=="systemd") sub(/^[-+!:@]+/,"",arg)
+        if (arg==panel || arg==launcher || (init=="systemd" && (arg=="telemt-panel" || arg=="telemt-panel.start"))) {print FILENAME; next}
+      }}
+    ' {} + >"$TEMP_DIR/other-services" || return 1
+    if [ -s "$TEMP_DIR/other-services" ]; then warn "$(t pending_conflict "$(head -n 1 "$TEMP_DIR/other-services")")"; return 1; fi
+  done
+}
+
+purge_rc4_binary() {
+  say "$(t pending_install)"
+  kv "$(t s_paths)" "$PANEL_BIN"
+  rc4_binary_alone || return 1
+  if [ -z "$PENDING_INSTALL" ]; then
+    ensure_temp_dir
+    PENDING_SOURCE="$TEMP_DIR/rc4-binary"
+    mkdir "$PENDING_SOURCE" && $SUDO sha256sum "$PANEL_BIN" >"$PENDING_SOURCE/binary-only" || return 1
+  fi
+  confirm_danger pending_remove_binary "$PANEL_BIN" || return 0
+  [ "$DRY_RUN" != 1 ] || return 0
+  if [ -z "$PENDING_INSTALL" ]; then
+    publish_pending_install || return 1
+    if ! rc4_binary_alone; then retire_pending_install; return 1; fi
+  fi
+  if $SUDO test -e "$PANEL_BIN" || $SUDO test -L "$PANEL_BIN"; then
+    rc4_panel_binary && [ "$($SUDO sha256sum "$PANEL_BIN")" = "$($SUDO cat "$PENDING_INSTALL/binary-only")" ] && rc4_binary_alone || return 1
+    run rm -f "$PANEL_BIN" || return 1
+  fi
+  retire_pending_install
+}
+
+recover_rc4_install() {
+  TEMP_DIR=""
+  trap installer_exit EXIT
+  prepare_rc4_pending_install || return 2
+  recover_pending_install || return 1
+}
+
+# SHA-256 of the extracted binaries in the published rc.4 archives. The GNU
+# and musl archives contain the same static executable for each variant/arch.
+# This is the only release adopted offline without an installer receipt.
+rc4_panel_binary() {
+  $SUDO test -f "$PANEL_BIN" && reinstall_trusted_file "$PANEL_BIN" && [ "$($SUDO stat -c %a "$PANEL_BIN")" = 755 ] || return 1
+  _rc4_hash=$($SUDO sha256sum "$PANEL_BIN") || return 1
+  case "${_rc4_hash%% *}" in
+    38b00f8039fda130d5b91823d48eff32aadeda6912b2db2dd6cdae8ff37e7379|d6decad4c0b79c5e4288d6ccf5707564b491dfd5804a8f3ad3555b4a1ddad3b5) RC4_VARIANT=full ;;
+    097ceb61ec3f9f4c412b0de6bd0ff347f103b4f3b5eddb4fc019ea3a49ba7f89|e2d6bf737dbf9e946cc1b9d4037af7fba6c0916c4bf43039bfba01d8d9bb77a0) RC4_VARIANT=lite ;;
+    *) return 1 ;;
+  esac
+}
+
+prepare_rc4_pending_install() {
+  _config_owner=$($SUDO stat -c %u "$CONFIG_FILE") || return 1
+  if [ "$_config_owner" = 0 ]; then
+    reinstall_trusted_file "$CONFIG_FILE" || return 1
+    if $SUDO test -e "$SUDOERS_FILE" || $SUDO test -L "$SUDOERS_FILE"; then return 1; fi
+    RUN_AS=root; _privileges=direct
+  else
+    [ "$_config_owner" = "$(id -u "$SYSTEM_USER")" ] && reinstall_trusted_parent "$CONFIG_DIR" || return 1
+    RUN_AS=user; _privileges=sudo
+  fi
+  ensure_temp_dir
+  _config_snapshot="$TEMP_DIR/rc4.toml"
+  worker_copy_optional "$(dirname "$CONFIG_FILE")" "$(basename "$CONFIG_FILE")" "$_config_snapshot" 1048576 &&
+    [ -f "$_config_snapshot" ] && grep -Eq '^# telemt-panel 1\.x — generated by install\.sh [0-9]{4}-[0-9]{2}-[0-9]{2}$' "$_config_snapshot" || return 1
+  STAGED_BIN="$PANEL_BIN"
+  _report="$TEMP_DIR/rc4-inspect.json"
+  timeout 15 "$STAGED_BIN" config inspect --config "$_config_snapshot" >"$_report" || return 1
+  [ "$(json_field "$_report" format)" = current ] && [ "$(json_field "$_report" privileges_mode)" = "$_privileges" ] &&
+    [ "$(json_field "$_report" panel_binary_path)" = "$PANEL_BIN" ] && [ "$(json_field "$_report" panel_service)" = "$SERVICE_NAME" ] || return 1
+  # A runtime-owned TOML cannot authorize new root grants or select a directory
+  # for recursive cleanup. Bind these choices to the invoking operator's layout.
+  detect_telemt
+  case "$INIT" in procd) _default=/usr/bin/telemt ;; entware) _default=/opt/bin/telemt ;; *) _default=/bin/telemt ;; esac
+  _expected_bin=${TP_TELEMT_BINARY:-${TELEMT_BIN_DETECTED:-$_default}}
+  _expected_parent=$(privilege_canonical_path "$(dirname "$_expected_bin")") || return 1
+  TELEMT_BIN=$(json_field "$_report" telemt_binary_path)
+  [ "$TELEMT_BIN" = "${_expected_parent%/}/$(basename "$_expected_bin")" ] || return 1
+  TELEMT_SVC=${TP_TELEMT_SERVICE:-$TELEMT_SVC}
+  [ "$(json_field "$_report" telemt_service)" = "$TELEMT_SVC" ] && [ "$TELEMT_SVC" != "$SERVICE_NAME" ] &&
+    [ "$(json_field "$_report" data_dir)" = "$DATA_DIR" ] || return 1
+  case "$INIT:$(json_field "$_report" service_manager)" in entware:custom|systemd:auto|openrc:auto|sysvinit:auto|procd:auto) ;; *) return 1 ;; esac
+  WORKER_PROTOCOL=1
+  worker_layout && [ "$(json_field "$_report" worker_state_dir)" = "$WORKER_STATE_DIR" ] || return 1
+  rc4_service_paths_clear || return 1
+  for _dir in "$DATA_DIR" "$CONFIG_DIR"; do
+    [ "$($SUDO readlink -f "$_dir")" = "$_dir" ] && [ "$($SUDO stat -c %u:%a "$_dir")" = "$_config_owner:750" ] || return 1
+  done
+  validate_runtime_directories
+  purge_data_parent_safe || return 1
+  for _path in "$POLICY_FILE" "$HELPER_FILE" "$PANEL_BIN.bak"; do
+    if $SUDO test -e "$_path" || $SUDO test -L "$_path"; then return 1; fi
+  done
+  LISTEN=$(json_field "$_report" listen); TLS_MODE=$(json_field "$_report" tls_mode); BASE_PATH=$(json_field "$_report" base_path)
+  # rc.4 did not record whether these directories predated installation.
+  # Only a directory still absent now can be attributed to this recovery.
+  : >"$TEMP_DIR/pending-dirs"
+  for _dir in "$WORKER_STATE_DIR" "$DATA_DIR/staging"; do
+    if ! $SUDO test -e "$_dir" && ! $SUDO test -L "$_dir"; then printf '%s\n' "$_dir" >>"$TEMP_DIR/pending-dirs"; fi
+  done
+  INSTALLED_TAG=v1.0.0-rc.4
+  _requested_variant=$BUILD_VARIANT
+  BUILD_VARIANT=$RC4_VARIANT
+  prepare_pending_install "$_config_snapshot" || return 1
+  : >"$PENDING_SOURCE/directories-ready"
+  BUILD_VARIANT=$_requested_variant
+  # Recognize the older templates byte for byte. Completion upgrades them so
+  # SysV and Entware can invoke the launcher's recovery-only entry point.
+  sed '/^if .* = --recover-only ]; then exit 0; fi$/d' "$PENDING_SOURCE/launcher" >"$PENDING_SOURCE/rc4-launcher" || return 1
+  if [ "$INIT" = procd ]; then
+    sed '/^  procd_set_param term_timeout 185$/d' "$PENDING_SOURCE/updater" >"$PENDING_SOURCE/rc4-updater" || return 1
+  fi
+}
+
 # The staged Go parser is authoritative, including legacy TOML.
 staged_inspect() {
   # Unknown commands in 0.6 start its daemon. An empty working directory keeps
@@ -4763,7 +5330,16 @@ publish_new_install_file() {
   _src="$1"; _dst="$2"; _uid="$3"; _gid="$4"; _mode="$5"
   _tmp=$(reinstall_as_owner "$_uid" "$_gid" mktemp "$(dirname "$_dst")/.telemt-panel-restore.XXXXXX") || return 1
   printf '%s %s %s %s\n' "$_uid" "$_gid" "$_tmp" "$_dst" >>"$TEMP_DIR/new-install-files" || return 1
-  if [ "$_uid" = 0 ]; then
+  if [ -n "$PENDING_INSTALL" ]; then
+    _inode=$(reinstall_as_owner "$_uid" "$_gid" stat -c '%d:%i' "$_tmp") || return 1
+    # shellcheck disable=SC2016
+    printf '%s %s %s %s %s\n' "$_uid" "$_gid" "$_tmp" "$_dst" "$_inode" | $SUDO sh -c 'umask 077; cat >>"$1/links"' record "$PENDING_INSTALL" || return 1
+  fi
+  if [ "$_uid" = 0 ] && [ -n "$PENDING_INSTALL" ]; then
+    # Write through the journaled inode. install(1) may unlink the mktemp file.
+    # shellcheck disable=SC2016
+    $SUDO sh -ec 'cat "$1" >"$2"; chown "$3:$4" "$2"; chmod "$5" "$2"' restore "$_src" "$_tmp" "${6:-0}" "$_gid" "$_mode" || return 1
+  elif [ "$_uid" = 0 ]; then
     $SUDO install -o "${6:-0}" -g "$_gid" -m "$_mode" "$_src" "$_tmp" || return 1
   else
     $SUDO cat "$_src" >"$TEMP_DIR/install-file.copy" || return 1
@@ -5185,8 +5761,8 @@ do_install() {
       if ! worker_as_owner test -f "$_pem" || ! worker_as_owner test -r "$_pem"; then die "$(t tls_cert_unreadable)"; fi
     done
   fi
-  setup_dirs
-  if [ "$WORKER_PROTOCOL" = 1 ] && [ "$DRY_RUN" != 1 ]; then
+  prepare_fresh_install
+  if [ "$DRY_RUN" != 1 ]; then
     : >"$TEMP_DIR/new-install-files"
     FRESH_FILE_ACTION=rollback
   fi
@@ -5201,6 +5777,7 @@ do_install() {
     run rm -f "$SUDOERS_FILE"
   fi
   install_service
+  if [ -n "$PENDING_INSTALL" ]; then retire_pending_install || die "$(t pending_conflict "$PENDING_INSTALL")"; fi
   configure_firewall
   start_service
 
@@ -5255,6 +5832,8 @@ prepare_removal() {
     require_tools readlink stat
   fi
   apply_layout
+  if [ "$CMD" = purge ]; then handle_pending_install
+  elif $SUDO test -e "$REINSTALL_DIR.pending" || $SUDO test -L "$REINSTALL_DIR.pending"; then die "$(t pending_action "$REINSTALL_DIR.pending")"; fi
   REMOVE_LAYOUT_DATA_DIR="$DATA_DIR"
   use_reinstall_layout || die "$(t reinstall_receipt_invalid "$REINSTALL_DIR")"
   if [ "$CMD" = uninstall ] && [ "${REINSTALL_LAYOUT_FOUND:-0}" = 1 ] &&
@@ -5319,11 +5898,13 @@ prepare_removal() {
     if [ "$SERVICE_MANAGER" = custom ] || [ "$INIT" = entware ]; then
       entware_service_managed "$SERVICE_FILE" || die "$(t remove_unsafe)"
     fi
-    if ! retained_service_uses_config; then die "$(t remove_unsafe)"; fi
+    if ! retained_service_uses_config; then die "$(t panel_service_mismatch "$SERVICE_FILE" "$PANEL_BIN" "$CONFIG_FILE")"; fi
   elif [ -f "$PANEL_BIN" ]; then
     # A failed removal may have unlinked the service after stopping it. Bind
     # that retry to the same binary at the same path.
-    if [ "$REINSTALL_LAYOUT_FOUND" != 1 ] || ! $SUDO test -f "$REINSTALL_DIR/stopped_binary"; then die "$(t remove_unsafe)"; fi
+    if [ "$REINSTALL_LAYOUT_FOUND" != 1 ] || ! $SUDO test -f "$REINSTALL_DIR/stopped_binary"; then
+      die "$(t panel_service_missing "$SERVICE_FILE" "$PANEL_BIN")"
+    fi
     _live_binary=$($SUDO sha256sum "$PANEL_BIN") || die "$(t remove_unsafe)"
     [ "$($SUDO cat "$REINSTALL_DIR/stopped_binary")" = "$_live_binary" ] || die "$(t remove_unsafe)"
   fi
