@@ -447,7 +447,10 @@ export const HUB_DOMAINS: readonly HubDomainSpec[] = [
     metrics: ({ upstreams, runtime, nowMs }, s) =>
       metricsOf(
         UPSTREAMS_HUB_METRICS,
-        upstreamsPagePayload(upstreams.data?.upstreams, runtime.data?.upstream_quality),
+        upstreamsPagePayload(upstreams.data?.upstreams, runtime.data?.upstream_quality, {
+          statsStale: upstreams.stale || !!upstreams.error,
+          qualityStale: runtime.stale || !!runtime.error,
+        }),
         s,
         nowMs,
       ),

@@ -1,5 +1,7 @@
 import type {
   RuntimeUpstreamQualityData,
+  TelegramProbe,
+  TelegramProbeDc,
   UpstreamStatus,
   UpstreamSummary,
   UpstreamsData,
@@ -109,9 +111,29 @@ function upstreamKinds(
 export function upstreamMeanLatency(upstreams: readonly UpstreamStatus[]): number | null {
   const measured = upstreams
     .map((u) => u.effective_latency_ms)
-    .filter((ms): ms is number => ms !== null);
+    .filter((ms): ms is number => typeof ms === "number" && Number.isFinite(ms));
   if (measured.length === 0) return null;
   return measured.reduce((a, b) => a + b, 0) / measured.length;
+}
+
+// Keep the widget bounded, with a complete attempt for a reply and a failure
+// when both are present. Counts still cover every DC in the current cycle.
+export function summarizeTelegramProbe(probe: TelegramProbe) {
+  let ok = 0;
+  let success: TelegramProbeDc | undefined;
+  let failure: TelegramProbeDc | undefined;
+  for (const dc of probe.dc) {
+    if (dc.status === "ok") {
+      ok += 1;
+      success ??= dc;
+    } else {
+      failure ??= dc;
+    }
+  }
+  return {
+    ok,
+    samples: [success, failure].filter((dc): dc is TelegramProbeDc => dc !== undefined),
+  };
 }
 
 /**

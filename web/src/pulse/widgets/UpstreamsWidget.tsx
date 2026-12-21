@@ -1,14 +1,17 @@
 import { useSnapshot } from "../../realtime";
-import type { RuntimeTopic, UpstreamStatus, UpstreamsTopic } from "../../realtime/topics";
+import type { RuntimeTopic, TelegramProbe, UpstreamStatus, UpstreamsTopic } from "../../realtime/topics";
 import { StatePill } from "../../ui/StatePill";
 import { Skeleton } from "../../ui/Skeleton";
 import { EmptyState } from "../../ui/EmptyState";
 import { fill, formatNumber, useStrings } from "../../i18n";
 import { cn } from "../../lib/cn";
 import { WidgetFrame } from "../WidgetFrame";
+import { telegramProbeTimings, upstreamRoutesSnapshot } from "../diag/upstreams.helpers";
+import { formatRtt } from "../formatting";
 import {
   computeUpstreams,
   computeUpstreamsCard,
+  summarizeTelegramProbe,
   type UpstreamsCardView,
 } from "./upstreams.helpers";
 
@@ -29,18 +32,14 @@ export function UpstreamsWidget() {
   const s = useStrings();
   const topic = useSnapshot<UpstreamsTopic>("upstreams");
   const runtime = useSnapshot<RuntimeTopic>("runtime");
-  // Both endpoints expose the same route snapshot. Disabling minimal
-  // statistics does not disable upstreams or their runtime-quality source.
-  // Prefer a fresh source, keeping its rows and summary together.
-  const sources = [
-    { data: topic.data?.upstreams, stale: topic.stale || !!topic.error },
-    { data: runtime.data?.upstream_quality, stale: runtime.stale || !!runtime.error },
-  ].filter(({ data }) => data?.enabled && (data.summary !== undefined || data.upstreams !== undefined));
-  const source = sources.find(({ stale }) => !stale) ?? sources[0];
-  const data = source?.data ?? null;
-  const loading = !source && [topic, runtime].some((snapshot) => !snapshot.data && !snapshot.error);
+  const data = upstreamRoutesSnapshot(topic.data?.upstreams, runtime.data?.upstream_quality, {
+    statsStale: topic.stale || !!topic.error,
+    qualityStale: runtime.stale || !!runtime.error,
+  });
+  const loading = !data && [topic, runtime].some((snapshot) => !snapshot.data && !snapshot.error);
   const routes = data?.upstreams ?? [];
-  const view = computeUpstreams(data);
+  const telegramLatency = routes.some((route) => route.telegram_probe?.mode === "telegram");
+  const view = computeUpstreams(data && { enabled: true, ...data });
   const card =
     view.status === "ok" && data !== null ? computeUpstreamsCard(view, data) : null;
 
@@ -48,7 +47,7 @@ export function UpstreamsWidget() {
     <WidgetFrame
       title={s.pulse.widgets.upstreams}
       diagDomain="upstreams"
-      stale={source?.stale}
+      stale={data?.stale}
       badge={card && card.total > 0 ? <HealthPill card={card} /> : undefined}
     >
       {loading && <Skeleton className="h-12 w-full" />}
@@ -66,6 +65,7 @@ export function UpstreamsWidget() {
           </p>
           {card.latencyMs !== null && (
             <p className="text-micro tabular-nums text-text-muted" data-testid="upstreams-latency">
+              {telegramLatency && <>{s.pulse.upstreams.probe.effectiveLatency}{" · "}</>}
               {formatNumber(s, Math.round(card.latencyMs))} {s.pulse.dc.rttUnit}
               {!card.directOnly && ` ${s.pulse.upstreams.onAverage}`}
             </p>
@@ -88,20 +88,65 @@ export function UpstreamsWidget() {
 
 function UpstreamRow({ upstream }: { upstream: UpstreamStatus }) {
   const s = useStrings();
-  const latency =
-    upstream.effective_latency_ms === null
-      ? "—"
-      : `${formatNumber(s, Math.round(upstream.effective_latency_ms))} ${s.pulse.dc.rttUnit}`;
+  const latency = formatRtt(upstream.effective_latency_ms, s, { precision: 0 });
   return (
-    <span className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 py-1 text-micro">
-      <span className={cn("h-1.5 w-1.5 rounded-full", upstream.healthy ? "bg-ok" : "bg-error")} />
-      <span className="min-w-0 truncate text-text-muted">
-        <span className="font-semibold uppercase text-text">{upstream.route_kind}</span>
-        {upstream.scopes && ` · ${upstream.scopes}`}
-        {` · ${fill(s.pulse.upstreams.checkedAgo, { seconds: formatNumber(s, upstream.last_check_age_secs) })}`}
-      </span>
-      <span className="font-mono tabular-nums text-text">{latency}</span>
-    </span>
+    <div className="min-w-0">
+      <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 py-1 text-micro">
+        <span
+          aria-hidden="true"
+          className={cn("h-1.5 w-1.5 rounded-full", upstream.healthy ? "bg-ok" : "bg-error")}
+        />
+        <span className="min-w-0 truncate text-text-muted">
+          <span className="font-semibold uppercase text-text">{upstream.route_kind}</span>
+          <span className="sr-only">
+            {upstream.healthy ? s.pulse.upstreams.healthy : s.pulse.upstreams.unhealthy}
+          </span>
+          {upstream.scopes && ` · ${upstream.scopes}`}
+          {` · ${fill(s.pulse.upstreams.checkedAgo, { seconds: formatNumber(s, upstream.last_check_age_secs) })}`}
+        </span>
+        <span className="font-mono tabular-nums text-text">{latency}</span>
+      </div>
+      {upstream.telegram_probe && <UpstreamProbeSummary probe={upstream.telegram_probe} />}
+    </div>
+  );
+}
+
+function UpstreamProbeSummary({ probe }: { probe: TelegramProbe }) {
+  const s = useStrings();
+  const labels = s.pulse.upstreams.probe;
+  const { ok, samples } = summarizeTelegramProbe(probe);
+  const total = probe.dc.length;
+  return (
+    <div className="ml-3.5 border-l border-border pl-2 pb-1.5 text-micro" data-testid="upstream-telegram-probe">
+      <p className="flex flex-wrap gap-x-2 gap-y-0.5 text-text-muted">
+        <strong className="text-text">{labels.title}</strong>
+        <span>{labels.mode[probe.mode]}</span>
+        <span>{fill(labels.age, { seconds: formatNumber(s, probe.last_check_age_secs) })}</span>
+      </p>
+      {total === 0 ? (
+        <p className="text-text-muted">{labels.empty}</p>
+      ) : (
+        <p className="flex flex-wrap gap-x-2 text-text-muted">
+          <span>{fill(labels.replied, { ok: formatNumber(s, ok), total: formatNumber(s, total) })}</span>
+          {ok < total && (
+            <span className="text-warn">
+              {fill(labels.failed, { count: formatNumber(s, total - ok) })}
+            </span>
+          )}
+        </p>
+      )}
+      {samples.map((dc) => {
+        const { connectMs, responseMs } = telegramProbeTimings(dc);
+        return (
+          <p key={dc.dc} className="flex flex-wrap gap-x-2 gap-y-0.5 text-text-muted" data-probe-dc={dc.dc}>
+            <strong className="text-text">DC {formatNumber(s, dc.dc)}</strong>
+            <span className={dc.status === "ok" ? "text-ok" : "text-warn"}>{labels.status[dc.status]}</span>
+            <span className="tabular-nums">{labels.connect} {formatRtt(connectMs, s, { precision: "adaptive" })}</span>
+            <span className="tabular-nums">{labels.responseWithConnect} {formatRtt(responseMs, s, { precision: "adaptive" })}</span>
+          </p>
+        );
+      })}
+    </div>
   );
 }
 
