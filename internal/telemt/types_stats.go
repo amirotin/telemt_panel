@@ -57,6 +57,21 @@ type UpstreamDcStatus struct {
 	IPPreference string   `json:"ip_preference"`
 }
 
+// TelegramProbeDC is the outcome of one retained endpoint attempt for a DC.
+type TelegramProbeDC struct {
+	DC         int16    `json:"dc"`
+	Status     string   `json:"status"`
+	ConnectMs  *float64 `json:"connect_ms"`
+	ResponseMs *float64 `json:"response_ms"`
+}
+
+// TelegramProbe is the latest completed probe snapshot for an upstream.
+type TelegramProbe struct {
+	Mode             string            `json:"mode"` // observe|telegram
+	LastCheckAgeSecs uint64            `json:"last_check_age_secs"`
+	DC               []TelegramProbeDC `json:"dc"`
+}
+
 // UpstreamStatus is one configured upstream's live health status.
 type UpstreamStatus struct {
 	UpstreamID         int                `json:"upstream_id"`
@@ -69,6 +84,7 @@ type UpstreamStatus struct {
 	LastCheckAgeSecs   uint64             `json:"last_check_age_secs"`
 	EffectiveLatencyMs *float64           `json:"effective_latency_ms"`
 	DC                 []UpstreamDcStatus `json:"dc"`
+	TelegramProbe      *TelegramProbe     `json:"telegram_probe,omitempty"`
 }
 
 // UpstreamSummaryData is a health/route-kind rollup of configured upstreams.

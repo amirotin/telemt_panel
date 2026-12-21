@@ -245,6 +245,7 @@ type RuntimeUpstreamQualityUpstreamData struct {
 	LastCheckAgeSecs   uint64                         `json:"last_check_age_secs"`
 	EffectiveLatencyMs *float64                       `json:"effective_latency_ms"`
 	DC                 []RuntimeUpstreamQualityDcData `json:"dc"`
+	TelegramProbe      *TelegramProbe                 `json:"telegram_probe,omitempty"`
 }
 
 // RuntimeUpstreamQualityData is the payload of GET /v1/runtime/upstream-quality
