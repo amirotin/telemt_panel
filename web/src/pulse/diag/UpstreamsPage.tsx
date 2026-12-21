@@ -294,6 +294,9 @@ export function UpstreamsPage() {
   const healthy = summary?.healthy_total ?? routes.filter((route) => route.healthy).length;
   const unhealthy = summary?.unhealthy_total ?? Math.max(0, configured - healthy);
   const policy = payload?.upstream_quality?.policy ?? null;
+  const failThreshold = selected?.telegram_probe?.mode === "telegram" && !selected.healthy
+    ? null
+    : policy?.unhealthy_fail_threshold ?? null;
   const zero = payload?.zero;
   const successPct = connectSuccessPct(zero);
 
@@ -618,10 +621,10 @@ export function UpstreamsPage() {
                           )}
                         >
                           {formatNumber(s, selected.fails)}
-                          {policy ? ` / ${formatNumber(s, policy.unhealthy_fail_threshold)}` : ""}
+                          {failThreshold !== null ? ` / ${formatNumber(s, failThreshold)}` : ""}
                         </strong>
                         <p className="mt-0.5 text-[11.5px] leading-tight text-text-faint">
-                          {policy
+                          {failThreshold !== null
                             ? s.details.pages.upstreams.view.untilExcluded
                             : s.details.pages.upstreams.view.consecutiveFailures}
                         </p>
