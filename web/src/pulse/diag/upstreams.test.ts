@@ -167,6 +167,42 @@ describe("Telegram probe projection freshness", () => {
     expect(payload?.summary?.healthy_total).toBe(1);
   });
 
+  it("keeps tied complete snapshots intact when an upstream id was reused", () => {
+    const statsRows = [
+      ...healthyStats.upstreams,
+      upstream({ upstream_id: 7, route_kind: "socks5", address: "127.0.0.1:1080" }),
+    ];
+    const summary = {
+      ...upstreams.summary!,
+      configured_total: 2,
+      healthy_total: 2,
+      socks5_total: 1,
+    };
+    const payload = upstreamsPagePayload({
+      ...healthyStats,
+      summary,
+      upstreams: statsRows,
+    }, {
+      ...failedRuntime,
+      generated_at_epoch_secs: healthyStats.generated_at_epoch_secs,
+      summary: { ...summary, healthy_total: 1, unhealthy_total: 1 },
+      upstreams: [
+        ...healthyStats.upstreams,
+        upstream({
+          upstream_id: 7,
+          route_kind: "socks5",
+          address: "127.0.0.1:1081",
+          healthy: false,
+          fails: 3,
+          effective_latency_ms: null,
+          telegram_probe: failedProbe,
+        }),
+      ],
+    });
+    expect(payload?.upstreams).toEqual(statsRows);
+    expect(payload?.summary).toBe(summary);
+  });
+
   it("drops an older probe when a complete newer projection no longer carries it", () => {
     const withoutProbe = {
       ...upstreams,

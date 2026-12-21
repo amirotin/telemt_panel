@@ -102,6 +102,10 @@ function hasRoutes(source: UpstreamRouteSource | null | undefined): source is Up
   return !!source?.enabled && (source.summary !== undefined || source.upstreams !== undefined);
 }
 
+function hasCompleteRouteList(source: UpstreamRouteSource): boolean {
+  return (source.upstreams?.length ?? 0) === source.summary?.configured_total;
+}
+
 export function upstreamRoutesSnapshot(
   stats: UpstreamRouteSource | null | undefined,
   quality: UpstreamRouteSource | null | undefined,
@@ -123,19 +127,21 @@ export function upstreamRoutesSnapshot(
   const qualityHasProbes = quality.upstreams?.some((row) => row.telegram_probe);
   const statsTime = stats.generated_at_epoch_secs;
   const qualityTime = quality.generated_at_epoch_secs;
+  const preferQuality = qualityHasProbes && (!statsHaveProbes || qualityTime > statsTime);
   if (
     (statsHaveProbes || qualityHasProbes)
     && Number.isFinite(statsTime)
     && Number.isFinite(qualityTime)
-    && statsTime !== qualityTime
   ) {
-    const newer = qualityTime > statsTime ? quality : stats;
-    if ((newer.upstreams?.length ?? 0) === newer.summary?.configured_total) {
-      return single(newer, false);
+    if (statsTime === qualityTime) {
+      if (hasCompleteRouteList(stats) && hasCompleteRouteList(quality)) {
+        return single(preferQuality ? quality : stats, false);
+      }
+    } else {
+      const newer = qualityTime > statsTime ? quality : stats;
+      if (hasCompleteRouteList(newer)) return single(newer, false);
     }
   }
-  const preferQuality = qualityHasProbes
-    && (!statsHaveProbes || quality.generated_at_epoch_secs > stats.generated_at_epoch_secs);
   return preferQuality
     ? {
         upstreams: mergeUpstreams(quality.upstreams, stats.upstreams),
