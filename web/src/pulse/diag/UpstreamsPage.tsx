@@ -1,16 +1,22 @@
 import { useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { formatNumber, useStrings, type Dict } from "../../i18n";
+import { fill, formatNumber, useStrings, type Dict } from "../../i18n";
 import { cn } from "../../lib/cn";
 import { useNow } from "../../people/useNow";
 import { useSnapshot } from "../../realtime";
-import type { RuntimeTopic, UpstreamStatus, UpstreamsTopic } from "../../realtime/topics";
+import type { RuntimeTopic, TelegramProbe, UpstreamStatus, UpstreamsTopic } from "../../realtime/topics";
 import { IconChevronDown, IconCheck, IconWarning } from "../../ui/icons";
 import { StatePill } from "../../ui/StatePill";
 import { useDetailSources, type DetailSourceInput } from "../sourceState";
 import { DetailHeader } from "./DetailHeader";
 import { upstreamsSources } from "./sourceDefinitions";
-import { connectSuccessPct, upstreamsPagePayload } from "./upstreams.helpers";
+import {
+  connectSuccessPct,
+  telegramProbeTimings,
+  upstreamLatencySamples,
+  upstreamsPagePayload,
+  type UpstreamLatencySeries,
+} from "./upstreams.helpers";
 import { formatDiagnosticDuration, formatRtt, formatPercent as diagnosticPercent } from "../formatting";
 
 const HIGH_RTT_MS = 250;
@@ -73,59 +79,157 @@ function RouteMark({ route }: { route: UpstreamStatus }) {
 }
 
 function DcLatencyChart({ route, s }: { route: UpstreamStatus; s: Dict }) {
-  const values = route.dc
-    .map((entry) => entry.latency_ema_ms)
+  const [series, setSeries] = useState<UpstreamLatencySeries>("telegram");
+  const view = s.details.pages.upstreams.view;
+  const labels = s.pulse.upstreams.probe;
+  const showingReply = series === "telegram" && !!route.telegram_probe;
+  const samples = upstreamLatencySamples(route, series);
+  const values = samples
+    .map((sample) => sample.latencyMs)
     .filter((value): value is number => value !== null && Number.isFinite(value));
   const maximum = Math.max(HIGH_RTT_MS, ...values, 1) * 1.08;
 
-  if (route.dc.length === 0) {
-    return (
-      <p className="grid min-h-44 place-items-center text-meta text-text-muted">
-        {s.details.pages.upstreams.view.noDcLatency}
-      </p>
-    );
-  }
-
   return (
-    <div
-      className="mt-5 grid min-h-48 grid-cols-5 items-end gap-2 sm:gap-4"
-      data-testid="upstreams-dc-latency"
-      role="img"
-      aria-label={s.details.pages.upstreams.view.dcLatencyChartLabel}
-    >
-      {route.dc.map((entry) => {
-        const latency = entry.latency_ema_ms;
-        const high = latency !== null && latency >= HIGH_RTT_MS;
-        const height = latency === null ? 4 : Math.max(7, (latency / maximum) * 100);
-        return (
-          <div key={entry.dc} className="flex min-w-0 flex-col items-center text-center">
-            <div className="flex h-28 w-full max-w-12 items-end rounded-md bg-surface-3 p-1">
-              <span
+    <section className="px-4 py-5 sm:px-5">
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <p className="text-label uppercase tracking-[0.12em] text-text-muted">{view.byDirection}</p>
+          <h3 className="mt-0.5 text-h3 font-semibold text-text">
+            {showingReply ? labels.response : view.rttThroughRoute}
+          </h3>
+          <p className="mt-0.5 text-micro text-text-muted">
+            {showingReply ? labels.responseIncludesConnect : `CONNECT EMA · ${view.lowerIsBetter}`}
+          </p>
+        </div>
+        {route.telegram_probe && (
+          <div
+            role="group"
+            aria-label={labels.chartMetric}
+            className="inline-flex rounded-full border border-border bg-surface-2 p-0.5 text-micro"
+          >
+            {(["telegram", "connect"] as const).map((metric) => (
+              <button
+                key={metric}
+                type="button"
+                aria-pressed={series === metric}
+                onClick={() => setSeries(metric)}
                 className={cn(
-                  "block w-full rounded-sm transition-[height]",
-                  latency === null ? "bg-muted/30" : high ? "bg-warn" : "bg-accent",
+                  "min-h-8 rounded-full px-2.5 py-1 font-semibold transition-colors",
+                  series === metric ? "bg-accent/15 text-accent" : "text-text-muted hover:text-text",
                 )}
-                style={{ height: `${height}%` }}
-              />
-            </div>
-            <strong
-              className={cn(
-                "mt-2 whitespace-nowrap text-meta tabular-nums",
-                high ? "text-warn" : "text-text",
-              )}
-            >
-              {formatMilliseconds(latency, s)}
-            </strong>
-            <span className="mt-0.5 text-micro font-semibold text-text-muted">DC {entry.dc}</span>
-            <span className="mt-0.5 min-h-7 break-words text-[11.5px] leading-tight text-text-faint">
-              {entry.ip_preference && entry.ip_preference.toLowerCase() !== "unknown"
-                ? entry.ip_preference
-                : "—"}
-            </span>
+              >
+                {metric === "telegram" ? labels.response : labels.connectEma}
+              </button>
+            ))}
           </div>
-        );
-      })}
-    </div>
+        )}
+      </div>
+      {samples.length === 0 ? (
+        <p className="grid min-h-44 place-items-center text-meta text-text-muted">
+          {showingReply ? labels.empty : view.noDcLatency}
+        </p>
+      ) : (
+        <div
+          className={cn(
+            "mt-5 grid min-h-48 items-end gap-2 sm:gap-4",
+            showingReply ? "grid-cols-3 sm:grid-cols-4 xl:grid-cols-6" : "grid-cols-5",
+          )}
+          data-testid="upstreams-dc-latency"
+          role="img"
+          aria-label={showingReply ? labels.responseChartLabel : view.dcLatencyChartLabel}
+        >
+          {samples.map(({ dc, latencyMs, ipPreference }) => {
+            const high = latencyMs !== null && latencyMs >= HIGH_RTT_MS;
+            const height = latencyMs === null
+              ? (showingReply ? 0 : 4)
+              : Math.max(7, (latencyMs / maximum) * 100);
+            return (
+              <div key={dc} data-latency-dc={dc} className="flex min-w-0 flex-col items-center text-center">
+                <div className="flex h-28 w-full max-w-12 items-end rounded-md bg-surface-3 p-1">
+                  <span
+                    className={cn(
+                      "block w-full rounded-sm transition-[height]",
+                      latencyMs === null ? "bg-muted/30" : high ? "bg-warn" : "bg-accent",
+                    )}
+                    style={{ height: `${height}%` }}
+                  />
+                </div>
+                <strong
+                  className={cn(
+                    "mt-2 whitespace-nowrap text-meta tabular-nums",
+                    high ? "text-warn" : "text-text",
+                  )}
+                >
+                  {formatMilliseconds(latencyMs, s)}
+                </strong>
+                <span className="mt-0.5 text-micro font-semibold text-text-muted">DC {dc}</span>
+                {!showingReply && (
+                  <span className="mt-0.5 min-h-7 break-words text-[11.5px] leading-tight text-text-faint">
+                    {ipPreference && ipPreference.toLowerCase() !== "unknown" ? ipPreference : "—"}
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function TelegramProbeDetails({ probe, s }: { probe: TelegramProbe; s: Dict }) {
+  const labels = s.pulse.upstreams.probe;
+  return (
+    <section className="border-t border-border px-4 py-5 sm:px-5" data-testid="telegram-probe-details">
+      <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-h3 font-semibold text-text">{labels.title}</h3>
+          <span className="rounded-full bg-surface-3 px-2 py-0.5 text-micro text-text-muted">
+            {labels.mode[probe.mode]}
+          </span>
+        </div>
+        <span className="text-micro text-text-muted">
+          {fill(labels.age, { seconds: formatNumber(s, probe.last_check_age_secs) })}
+        </span>
+      </header>
+      {probe.mode === "observe" && (
+        <p className="mt-1 text-micro text-text-muted">{labels.observeHint}</p>
+      )}
+      {probe.dc.length === 0 ? (
+        <p className="mt-3 text-meta text-text-muted">{labels.empty}</p>
+      ) : (
+        <>
+          <p className="mt-1 text-micro text-text-muted">{labels.responseIncludesConnect}</p>
+          <table aria-label={labels.title} className="mt-3 w-full table-fixed text-left text-micro">
+            <thead className="border-b border-border text-text-muted">
+              <tr>
+                <th scope="col" className="w-[20%] py-2 pr-1 font-medium">DC</th>
+                <th scope="col" className="w-[30%] py-2 pr-1 font-medium">{labels.result}</th>
+                <th scope="col" className="w-[20%] py-2 pr-1 font-medium">{labels.connect}</th>
+                <th scope="col" className="py-2 font-medium">{labels.response}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {probe.dc.map((dc) => {
+                const { connectMs, responseMs } = telegramProbeTimings(dc);
+                return (
+                  <tr key={dc.dc} data-probe-dc={dc.dc}>
+                    <th scope="row" className="break-words py-2 pr-1 font-semibold text-text">
+                      DC {formatNumber(s, dc.dc)}
+                    </th>
+                    <td className={cn("break-words py-2 pr-1", dc.status === "ok" ? "text-ok" : "text-warn")}>
+                      {labels.status[dc.status]}
+                    </td>
+                    <td className="py-2 pr-1 tabular-nums">{formatMilliseconds(connectMs, s)}</td>
+                    <td className="py-2 tabular-nums">{formatMilliseconds(responseMs, s)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </>
+      )}
+    </section>
   );
 }
 
@@ -140,7 +244,10 @@ export function UpstreamsPage() {
 
   const stats = upstreams.data?.upstreams ?? null;
   const quality = runtime.data?.upstream_quality ?? null;
-  const payload = upstreamsPagePayload(stats, quality);
+  const payload = upstreamsPagePayload(stats, quality, {
+    statsStale: upstreams.stale || !!upstreams.error,
+    qualityStale: runtime.stale || !!runtime.error,
+  });
 
   const inputs: Record<string, DetailSourceInput> = {
     upstreams: {
@@ -176,6 +283,11 @@ export function UpstreamsPage() {
 
   const routes = payload?.upstreams ?? [];
   const selected = routes.find((route) => route.upstream_id === selectedId) ?? routes[0] ?? null;
+  const telegramSelection = routes.some((route) => route.telegram_probe?.mode === "telegram");
+  const probeLabels = s.pulse.upstreams.probe;
+  const routeHints = selected?.telegram_probe?.mode === "telegram"
+    ? probeLabels
+    : s.details.pages.upstreams.view;
   const visibleRoutes = onlyUnhealthy ? routes.filter((route) => !route.healthy) : routes;
   const summary = payload?.summary;
   const configured = summary?.configured_total ?? routes.length;
@@ -305,12 +417,18 @@ export function UpstreamsPage() {
                   <span className="text-accent">→</span>
                   <span>{s.details.pages.upstreams.view.health}</span>
                   <span className="text-accent">→</span>
-                  <span>{s.details.pages.upstreams.view.weightAndRtt}</span>
+                  <span>
+                    {telegramSelection ? probeLabels.confirmedDc : s.details.pages.upstreams.view.weightAndRtt}
+                  </span>
                   <span className="text-accent">→</span>
-                  <span>{s.details.pages.upstreams.view.randomChoice}</span>
+                  <span>
+                    {telegramSelection ? probeLabels.responseWeight : s.details.pages.upstreams.view.randomChoice}
+                  </span>
                 </p>
                 <p className="mt-1 text-micro leading-relaxed text-text-muted">
-                  {s.details.pages.upstreams.view.selectionDescription}
+                  {telegramSelection
+                    ? probeLabels.telegramSelection
+                    : s.details.pages.upstreams.view.selectionDescription}
                 </p>
               </div>
 
@@ -468,7 +586,9 @@ export function UpstreamsPage() {
                     <div className="grid grid-cols-2 border-y border-border sm:grid-cols-4">
                       <div className="min-w-0 border-b border-r border-border px-3 py-3 sm:border-b-0 sm:px-4">
                         <p className="text-micro text-text-muted">
-                          {s.details.pages.upstreams.view.effectiveRtt}
+                          {selected.telegram_probe?.mode === "telegram"
+                            ? probeLabels.responseAverage
+                            : s.details.pages.upstreams.view.effectiveRtt}
                         </p>
                         <strong
                           className={cn(
@@ -482,7 +602,9 @@ export function UpstreamsPage() {
                           {formatMilliseconds(selected.effective_latency_ms, s)}
                         </strong>
                         <p className="mt-0.5 text-[11.5px] leading-tight text-text-faint">
-                          {s.details.pages.upstreams.view.availableDcAverage}
+                          {selected.telegram_probe?.mode === "telegram"
+                            ? probeLabels.confirmedAverage
+                            : s.details.pages.upstreams.view.availableDcAverage}
                         </p>
                       </div>
                       <div className="min-w-0 border-b border-border px-3 py-3 sm:border-b-0 sm:border-r sm:px-4">
@@ -532,22 +654,11 @@ export function UpstreamsPage() {
                       </div>
                     </div>
 
-                    <section className="px-4 py-5 sm:px-5">
-                      <div className="flex flex-wrap items-end justify-between gap-2">
-                        <div>
-                          <p className="text-label uppercase tracking-[0.12em] text-text-muted">
-                            {s.details.pages.upstreams.view.byDirection}
-                          </p>
-                          <h3 className="mt-0.5 text-h3 font-semibold text-text">
-                            {s.details.pages.upstreams.view.rttThroughRoute}
-                          </h3>
-                        </div>
-                        <span className="text-micro text-text-muted">
-                          EMA · {s.details.pages.upstreams.view.lowerIsBetter}
-                        </span>
-                      </div>
-                      <DcLatencyChart route={selected} s={s} />
-                    </section>
+                    <DcLatencyChart key={selected.upstream_id} route={selected} s={s} />
+
+                    {selected.telegram_probe && (
+                      <TelegramProbeDetails probe={selected.telegram_probe} s={s} />
+                    )}
 
                     <footer
                       className={cn(
@@ -559,9 +670,7 @@ export function UpstreamsPage() {
                         {selected.healthy ? "i" : "!"}
                       </span>
                       <p>
-                        {selected.healthy
-                          ? s.details.pages.upstreams.view.routeParticipates
-                          : s.details.pages.upstreams.view.routeExcluded}
+                        {selected.healthy ? routeHints.routeParticipates : routeHints.routeExcluded}
                       </p>
                     </footer>
                   </div>
@@ -693,10 +802,9 @@ export function UpstreamsPage() {
                       </div>
                     </div>
                     <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4 text-meta text-text-muted">
-                      <span>{s.details.pages.upstreams.view.excludedAfter}</span>
+                      <span>{s.details.pages.upstreams.view.exclusionThreshold}</span>
                       <strong className="text-text">
-                        {formatNumber(s, policy.unhealthy_fail_threshold)}{" "}
-                        {s.details.pages.upstreams.view.failedCyclesInRow}
+                        {formatNumber(s, policy.unhealthy_fail_threshold)}
                       </strong>
                     </div>
                   </>

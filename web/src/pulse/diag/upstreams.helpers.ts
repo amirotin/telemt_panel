@@ -1,6 +1,7 @@
 import type {
   RuntimeUpstreamQualityData,
   RuntimeUpstreamQualityPolicy,
+  TelegramProbeDc,
   UpstreamStatus,
   UpstreamSummary,
   UpstreamsData,
@@ -49,17 +50,24 @@ export function bestLatencyMs(upstreams: readonly UpstreamStatus[] | undefined):
 // that is wrong: `upstreams[]` «повторяет сущность upstream и её `dc[]`»,
 // so the two are one entity seen from two endpoints.
 //
-// THE MERGE RULE, applied to all three blocks the two halves duplicate:
-// the stats copy wins where it has a value, quality fills what stats does
-// not carry, and an id only quality knows about is appended. Nothing is
-// averaged and nothing is invented — both numbers come from the same proxy,
-// and preferring one endpoint consistently is what stops the page from
-// showing two slightly different answers to the same question.
+// Legacy fields can fall back independently. The probe, its effective latency
+// (including null) and its health belong to the same observation.
 function mergeUpstream(stats: UpstreamStatus, quality: UpstreamStatus): UpstreamStatus {
-  return {
+  const merged = {
     ...quality,
     ...Object.fromEntries(Object.entries(stats).filter(([, value]) => value !== undefined && value !== null)),
   } as UpstreamStatus;
+  const probe = stats.telegram_probe ?? quality.telegram_probe;
+  if (!probe) return merged;
+  const measured = stats.telegram_probe ? stats : quality;
+  return {
+    ...merged,
+    telegram_probe: probe,
+    effective_latency_ms: measured.effective_latency_ms,
+    healthy: measured.healthy,
+    fails: measured.fails,
+    last_check_age_secs: measured.last_check_age_secs,
+  };
 }
 
 export function mergeUpstreams(
@@ -80,13 +88,103 @@ export function mergeUpstreams(
   return [...merged, ...byId.values()];
 }
 
+type UpstreamRouteSource = Pick<
+  UpstreamsData,
+  "enabled" | "generated_at_epoch_secs" | "summary" | "upstreams"
+>;
+
+interface UpstreamSourceFreshness {
+  statsStale?: boolean;
+  qualityStale?: boolean;
+}
+
+function hasRoutes(source: UpstreamRouteSource | null | undefined): source is UpstreamRouteSource {
+  return !!source?.enabled && (source.summary !== undefined || source.upstreams !== undefined);
+}
+
+export function upstreamRoutesSnapshot(
+  stats: UpstreamRouteSource | null | undefined,
+  quality: UpstreamRouteSource | null | undefined,
+  { statsStale = false, qualityStale = false }: UpstreamSourceFreshness = {},
+) {
+  const single = (source: UpstreamRouteSource, stale: boolean) => ({
+    upstreams: source.upstreams ?? [],
+    summary: source.summary,
+    stale,
+  });
+
+  if (!hasRoutes(stats)) return hasRoutes(quality) ? single(quality, qualityStale) : null;
+  if (!hasRoutes(quality) || qualityStale) return single(stats, statsStale);
+  if (statsStale) return single(quality, false);
+
+  // Keep the summary with the source reporting the newest probe window.
+  // Equal timestamps and two legacy sources retain the stats priority.
+  const statsHaveProbes = stats.upstreams?.some((row) => row.telegram_probe);
+  const qualityHasProbes = quality.upstreams?.some((row) => row.telegram_probe);
+  const statsTime = stats.generated_at_epoch_secs;
+  const qualityTime = quality.generated_at_epoch_secs;
+  if (
+    (statsHaveProbes || qualityHasProbes)
+    && Number.isFinite(statsTime)
+    && Number.isFinite(qualityTime)
+    && statsTime !== qualityTime
+  ) {
+    const newer = qualityTime > statsTime ? quality : stats;
+    if ((newer.upstreams?.length ?? 0) === newer.summary?.configured_total) {
+      return single(newer, false);
+    }
+  }
+  const preferQuality = qualityHasProbes
+    && (!statsHaveProbes || quality.generated_at_epoch_secs > stats.generated_at_epoch_secs);
+  return preferQuality
+    ? {
+        upstreams: mergeUpstreams(quality.upstreams, stats.upstreams),
+        summary: quality.summary,
+        stale: false,
+      }
+    : {
+        upstreams: mergeUpstreams(stats.upstreams, quality.upstreams),
+        summary: stats.summary ?? quality.summary,
+        stale: false,
+      };
+}
+
+export function telegramProbeTimings(dc: TelegramProbeDc) {
+  return {
+    connectMs: dc.status === "connect_error" ? null : dc.connect_ms,
+    responseMs: dc.status === "ok" ? dc.response_ms : null,
+  };
+}
+
+export type UpstreamLatencySeries = "telegram" | "connect";
+
+export function upstreamLatencySamples(route: UpstreamStatus, series: UpstreamLatencySeries): Array<{
+  dc: number;
+  latencyMs: number | null;
+  ipPreference?: string;
+}> {
+  if (series === "telegram" && route.telegram_probe) {
+    return route.telegram_probe.dc.map((entry) => ({
+      dc: entry.dc,
+      latencyMs: telegramProbeTimings(entry).responseMs,
+    }));
+  }
+  return route.dc.map((entry) => ({
+    dc: entry.dc,
+    latencyMs: entry.latency_ema_ms,
+    ipPreference: entry.ip_preference,
+  }));
+}
+
 export function upstreamsPagePayload(
   stats: UpstreamsData | null | undefined,
   quality: RuntimeUpstreamQualityData | null | undefined,
+  freshness?: UpstreamSourceFreshness,
 ): UpstreamsPagePayload | null {
   if (!stats && !quality) return null;
-  const upstreams = mergeUpstreams(stats?.upstreams, quality?.upstreams);
-  const summary = stats?.summary ?? quality?.summary;
+  const routing = upstreamRoutesSnapshot(stats, quality, freshness);
+  const upstreams = routing?.upstreams ?? [];
+  const summary = routing?.summary;
   // The four connect counters live on both endpoints under different names
   // (`zero` vs `counters`) and mean the same thing. The page shows them
   // once; quality's copy is the fallback for a build where the stats half

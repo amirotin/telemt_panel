@@ -439,6 +439,27 @@ export interface RuntimeUpstreamQualityDc {
   ip_preference: string;
 }
 
+export type TelegramProbeStatus =
+  | "ok"
+  | "timeout"
+  | "invalid_response"
+  | "connect_error"
+  | "io_error"
+  | "internal_error";
+
+export interface TelegramProbeDc {
+  dc: number;
+  status: TelegramProbeStatus;
+  connect_ms: number | null;
+  response_ms: number | null;
+}
+
+export interface TelegramProbe {
+  mode: "observe" | "telegram";
+  last_check_age_secs: number;
+  dc: TelegramProbeDc[];
+}
+
 export interface RuntimeUpstreamQualityUpstream {
   upstream_id: number;
   route_kind: string;
@@ -450,6 +471,7 @@ export interface RuntimeUpstreamQualityUpstream {
   last_check_age_secs: number;
   effective_latency_ms: number | null;
   dc: RuntimeUpstreamQualityDc[];
+  telegram_probe?: TelegramProbe;
 }
 
 // RuntimeUpstreamQualityData is the "runtime" topic's `upstream_quality`
@@ -501,6 +523,7 @@ export interface UpstreamStatus {
   last_check_age_secs: number;
   effective_latency_ms: number | null;
   dc: UpstreamDcRow[];
+  telegram_probe?: TelegramProbe;
 }
 
 export interface UpstreamSummary {

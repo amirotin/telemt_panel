@@ -57,7 +57,9 @@ describe("overview upstream data availability", () => {
   );
   it("does not require runtime quality when stats has routes", () => {
     fixture(upstreams, null);
-    expect(renderToStaticMarkup(<UpstreamsWidget />)).toContain('data-testid="upstreams-card"');
+    const html = renderToStaticMarkup(<UpstreamsWidget />);
+    expect(html).toContain('data-testid="upstreams-card"');
+    expect(html).not.toContain('data-testid="upstream-telegram-probe"');
   });
   it("prefers fresh runtime routes over cached stats", () => {
     fixture(
@@ -102,4 +104,69 @@ describe("overview upstream data availability", () => {
       expect(html).not.toContain('data-testid="upstreams-card"');
     },
   );
+});
+
+describe("Telegram probe in the overview", () => {
+  it("shows the current reply and a failure with their own CONNECT times", () => {
+    fixture(disabled, {
+      ...upstreamQuality,
+      upstreams: upstreamQuality.upstreams!.map((row) => ({
+        ...row,
+        telegram_probe: {
+          mode: "observe",
+          last_check_age_secs: 19,
+          dc: [
+            { dc: 2, status: "timeout", connect_ms: 8, response_ms: null },
+            { dc: 203, status: "ok", connect_ms: 0, response_ms: 348 },
+          ],
+        },
+      })),
+    });
+    const html = renderToStaticMarkup(<UpstreamsWidget />);
+    expect(html).toContain('data-testid="upstream-telegram-probe"');
+    expect(html).toContain('data-probe-dc="203"');
+    expect(html).toContain("Наблюдение");
+    expect(html).toContain("Ответ получен");
+    expect(html).toContain("Таймаут");
+    expect(html).toContain("Ответили 1 из 2 DC");
+    expect(html).toContain("19 с назад");
+    expect(html).toContain("CONNECT 0 мс");
+    expect(html).toContain("До ответа Telegram с CONNECT 348 мс");
+    expect(html).toContain("До ответа Telegram с CONNECT —");
+  });
+
+  it("clears the previous response time when the newer probe fails before CONNECT", () => {
+    fixture({
+      ...upstreams,
+      upstreams: upstreams.upstreams!.map((row) => ({
+        ...row,
+        effective_latency_ms: 999,
+        telegram_probe: {
+          mode: "telegram",
+          last_check_age_secs: 12,
+          dc: [{ dc: 203, status: "ok", connect_ms: 42, response_ms: 999 }],
+        },
+      })),
+    }, {
+      ...upstreamQuality,
+      generated_at_epoch_secs: upstreams.generated_at_epoch_secs + 1,
+      summary: { ...upstreamQuality.summary!, healthy_total: 0, unhealthy_total: 1 },
+      upstreams: upstreamQuality.upstreams!.map((row) => ({
+        ...row,
+        healthy: false,
+        effective_latency_ms: null,
+        telegram_probe: {
+          mode: "telegram",
+          last_check_age_secs: 1,
+          dc: [{ dc: 203, status: "connect_error", connect_ms: null, response_ms: null }],
+        },
+      })),
+    });
+    const html = renderToStaticMarkup(<UpstreamsWidget />);
+    expect(html).toContain("Для выбора маршрута");
+    expect(html).toContain("Ошибка подключения");
+    expect(html).toContain("До ответа Telegram с CONNECT —");
+    expect(html).not.toContain("999");
+    expect(html).not.toContain("0 мс");
+  });
 });
